@@ -1,0 +1,192 @@
+# Telegraph design
+
+The spec. The README is the tour; this is what the code promises. Change it
+in the same commit as the behavior.
+
+## Pieces
+
+- `telegraph daemon` owns `org.freedesktop.Notifications` on the session
+  bus, the history and the one list of popups. It also serves a Unix socket,
+  `$XDG_RUNTIME_DIR/telegraph/telegraph.sock`, to everything else.
+- `telegraph-board` is one GTK4 layer-shell process holding two kinds of
+  window: the popups (top right, namespace `telegraph-popups`, no keyboard)
+  and the drawer (namespace `telegraph`, anchored at the bar icon you
+  clicked by `bar_anchor::drawer`). The daemon starts it and starts it again
+  when it has popups to show and no board is listening.
+- `telegraph bar` is the waybar module: it subscribes to the socket and
+  prints the daemon's lines. It starts the daemon if none is running.
+- The CLI talks to the socket, except `telegraph ls`, which reads the
+  history read-only and works with no daemon.
+
+`telegraph-core` has the model, the desk (the state machine), the store,
+the bar line, config, markup cleaning, picture decoding and the socket
+protocol. It has no D-Bus and no GTK, so every rule below has a test there.
+
+## D-Bus
+
+`org.freedesktop.Notifications` at `/org/freedesktop/Notifications`,
+spec 1.2:
+
+- `GetServerInformation`: `Telegraph`, `Lamproom`, the crate version, `1.2`.
+- `GetCapabilities`: `actions`, `body`, `body-hyperlinks`, `body-markup`,
+  `icon-static`, `persistence`.
+- `Notify`, `CloseNotification`, and the signals `NotificationClosed` and
+  `ActionInvoked`.
+
+Hints read: `urgency`, `category`, `desktop-entry`, `image-data` (and the
+old `image_data`, `icon_data`), `image-path` (and `image_path`), `resident`,
+`transient`, `value`. Every hint, read or not, is kept raw in the history as
+JSON (byte arrays as their length) for rules to use later.
+
+`io.github.nathanielinman.Telegraph` on the same path has one property,
+`DoNotDisturb` (boolean, read and write), with `PropertiesChanged` when it
+flips. Tannoy and other readers follow it there.
+
+The daemon asks for the name with `DO_NOT_QUEUE` and never sets
+`ALLOW_REPLACEMENT`. If someone else owns it, the daemon says who might
+(swaync, dunst or mako) and exits; `--replace` adds `REPLACE_EXISTING`, which
+works against daemons that allow it. When the bus takes the name away
+(`NameLost`) the daemon exits cleanly. A second Telegraph daemon finds the
+lock (`daemon.lock`, flock) held and exits 75, which the systemd unit treats
+as success.
+
+## Lifecycle
+
+A notification is **open** from its `Notify` until one of these ends it:
+
+| Ends it | State in history | `NotificationClosed` reason |
+| --- | --- | --- |
+| You dismiss it (x, middle click, `x` key, Clear all) | `dismissed` | 2 |
+| You take an action, and it is not resident | `acted` | 2, after `ActionInvoked` |
+| Its app calls `CloseNotification` | `closed` | 3 |
+| A transient one's popup leaves the screen | never stored | 1 |
+
+Open notifications are the unread ones. A popup is only a view of an open
+notification, and these rules hold:
+
+1. The desk's popup list is the only truth. The board draws exactly the
+   popups in the last snapshot, in order, newest on top, and drops any
+   window not in it. A board that loses the socket clears its popups.
+2. A popup leaves the screen when its time runs out, when the cap
+   (`popups.max`) pushes it off the bottom, when do not disturb comes on,
+   or when its notification ends. Leaving the screen does not end the
+   notification, except a transient one.
+3. A replace (`replaces_id` of an open notification) keeps the id and the
+   first arrival time, updates everything else and pops it up again with a
+   fresh clock.
+4. The clock: `expire_timeout` above 0 is used as given; 0 means stay until
+   answered when `popups.sticky` is on; -1 takes the urgency's timeout from
+   the config, where 0 also means stay. The pointer on a popup stops its
+   clock, and leaving gives it at least 2 seconds.
+5. An action on a resident notification sends `ActionInvoked`, takes its
+   popup away and leaves it open.
+6. If no board is connected (it crashed), the daemon lets every held clock
+   run again, so nothing waits on a pointer that is gone.
+7. Do not disturb: new notifications go straight to the drawer, except
+   critical ones while `dnd.critical` is on. Turning it on takes every popup
+   that may not pop off the screen. Turning it off shows nothing new: what
+   arrived meanwhile is in the drawer.
+
+A test in `desk.rs` runs 200 random sequences of 120 calls (notify,
+replace, close, dismiss, invoke, hover, the clock, do not disturb, clear
+all), each round with its own cap and timing, and checks after every call
+that every popup belongs to an open notification. At the end of a round the
+pointer leaves, a day passes, and only popups that wait for an answer may
+still be up.
+
+On restart the daemon loads the unread notifications from the history and
+keeps numbering after the highest stored id. They come back with
+`live = false`: their app no longer hears about them, so their buttons are
+gone and dismissing them sends no signal. Do not disturb is kept in
+`state.json` beside the history.
+
+## The lamp
+
+The bar shows one level, the highest any unread notification asks for:
+
+- `red`: a critical notification. Nothing else turns it red.
+- `amber`: one is **waiting**: it is live, it asked to stay until answered
+  (`expire_timeout` 0 or resident) and has a button.
+- `frost`: anything else unread.
+- `quiet`: nothing unread.
+
+The line is `{"text", "alt", "class", "tooltip"}`. The text is a bell glyph
+(crossed out under do not disturb, ringing when anything is unread) and the
+unread count. `class` is `[level]`, plus `"dnd"`. `alt` is the level, or
+`dnd-<level>`. The tooltip has counts and app names only: tooltips end up in
+screenshots, and the drawer is where text belongs. The daemon sends a line
+only when it changed.
+
+## Socket protocol
+
+Newline-delimited JSON, one request a line, one reply a line:
+`{"cmd":"toggle","anchor":{...}}` answered by `{"ok":true}` or
+`{"ok":false,"error":"..."}`. Commands: `ping`, `snapshot`, `subscribe`
+(`kind` `board` or `bar`), `toggle` and `show` (with the bar anchor and the
+caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action}`,
+`hover {id, on}`, `clear_all`, `dnd {on}` (null flips), `quit`.
+
+A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
+`{"event":"snapshot","snapshot":{...}}` on every change, `show`, `toggle`,
+`hide` and `quit`. A snapshot has `dnd`, `level`, `unread`, `needs_you`
+(critical count), `popups` (top first) and the newest 200 open
+notifications. The drawer reads anything older and the History tab from the
+database itself, read-only, off the main thread.
+
+A `ping` reply carries `stale: true` when the daemon's binary was replaced
+by an upgrade; the CLI then restarts it.
+
+## Store
+
+SQLite in WAL mode at `~/.local/state/telegraph/history.db`, versioned by
+`PRAGMA user_version` with migrations applied in order. One table, `notes`:
+id, app, summary, body (cleaned markup), text (summary and body as plain
+text, for search), icon, image (a file path), actions (JSON pairs),
+urgency, category, desktop_entry, timeout, resident, transient, progress,
+at, updated (Unix ms), state, hints (raw JSON). Indexes on updated, app and
+state. A row is written when a notification arrives, on every replace and
+when it ends; transient ones are never written.
+
+Rows older than `history.keep_days` (30) by `updated` are deleted every 6 hours,
+along with pictures in `~/.cache/telegraph/images` nobody has sent for
+that long.
+`image-data` pixels are written there as PNG named by content hash, so an
+app's avatar sent a hundred times is one file. Pictures over 4096 pixels on
+a side, or whose fields disagree with their data, are dropped.
+
+## Untrusted input
+
+Everything in a `Notify` comes from any process on the bus. Bodies keep
+`<b>`, `<i>`, `<u>` and `<a href>` with http, https and mailto links, and
+lose every other tag; entities are normalized so the GTK label never fails
+to parse. Icons and image paths are only read, never run. Summaries and
+bodies never reach the bar or a tooltip.
+
+## Config
+
+`~/.config/telegraph/config.toml`; `packaging/examples/config.toml` lists
+every key with its default. A bad file keeps the defaults and shows the
+error at the top of the drawer. The board reloads it on change; the daemon
+reads it at start (`telegraph restart`).
+
+- `[popups]`: `timeout_low` 5, `timeout_normal` 10, `timeout_critical` 20
+  (seconds, 0 stays), `sticky` true, `max` 5, `width` 400, `margin_top` 10,
+  `margin_right` 10, `icon_size` 48.
+- `[dnd]`: `critical` true.
+- `[history]`: `keep_days` 30.
+- `[bar]`: `namespace` "waybar".
+- `[drawer]`: `width` 440, `max_height` 0.8, `gap` 8.
+- `[theme]`: `font`.
+
+Styles: bar-anchor's shared look, then `~/.config/bar-anchor/style.css`,
+then `~/.config/telegraph/style.css`.
+
+## Later
+
+0.2 and 0.3 add per-app rules (mute, hold, raise, by app, category and
+text), bundles that fold a burst from one app into one popup, a lane for
+agents and long-running jobs keyed on the `category` hint, snooze, automatic
+quiet during screen shares and full-screen windows, and a weekly noise
+report. The pieces they need are already here: raw hints and the category
+in every row, one place (`Desk::notify`) that decides whether a
+notification pops up, and a schema that migrates.
