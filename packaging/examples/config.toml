@@ -1,0 +1,38 @@
+# ~/.config/telegraph/config.toml. Every key is optional; these are the
+# defaults. `telegraph restart` applies a change.
+
+[popups]
+# Seconds a popup stays when its app leaves the timeout to Telegraph, by
+# urgency. 0 keeps it until you answer it. A popup's clock stops while the
+# pointer is on it.
+timeout_low = 5
+timeout_normal = 10
+timeout_critical = 20
+# An app may ask for a popup that never expires (expire_timeout 0).
+sticky = true
+# Most popups on screen at once; older ones leave it for the drawer.
+max = 5
+width = 400
+margin_top = 10
+margin_right = 10
+icon_size = 48
+
+[dnd]
+# Critical notifications still pop up while do not disturb is on.
+critical = true
+
+[history]
+# Days the history keeps every notification.
+keep_days = 30
+
+[bar]
+# The bar's layer-shell namespace, to find its edge.
+namespace = "waybar"
+
+[drawer]
+width = 440.0
+max_height = 0.8
+gap = 8.0
+
+[theme]
+# font = "PragmataPro Liga"

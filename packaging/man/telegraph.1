@@ -1,0 +1,99 @@
+.TH TELEGRAPH 1 "2026-12-17" "telegraph" "User Commands"
+.SH NAME
+telegraph \- notifications for waybar, with a lamp, popups and a drawer
+.SH SYNOPSIS
+.B telegraph
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B telegraph
+is a notification daemon: it owns
+.B org.freedesktop.Notifications
+on the session bus, shows popups at the top right of the screen, keeps every
+notification in a history for 30 days, and puts a lamp in waybar coloured by
+the most urgent unread notification: dim when nothing is unread, frost for
+routine ones, amber when one waits for an answer, red only when one is
+critical.
+Clicking the lamp opens a drawer
+.RB ( telegraph\-board )
+with the unread notifications grouped by app, a search over the history, and
+the keys j, k, Enter, x and /.
+.PP
+One binary is the daemon, the waybar module and the command line.
+.BR toggle ,
+.B show
+and
+.B bar
+start the daemon when it is not running.
+.SH COMMANDS
+.TP
+.BR toggle " [" \-\-center ]
+Open or close the drawer next to the lamp that was clicked (waybar runs this).
+With
+.BR \-\-center ,
+open it centered on the screen.
+.TP
+.BR show " [" \-\-center "], " hide
+Open or close the drawer.
+.TP
+.BR dnd " [" on | off | toggle ]
+Do not disturb: popups are held (critical ones still show) and notifications
+go straight to the drawer.
+With no argument, print whether it is on.
+.TP
+.BR ls " [" \-\-app
+.IR name ] " " [ \-\-since
+.IR span ] " " [ \-\-unread "] [" \-\-limit
+.IR n "] [" \-\-json ]
+The history, newest first, read straight from the history file (the daemon
+need not run).
+.I span
+is a number and a unit:
+.BR 45s ,
+.BR 30m ,
+.BR 2h ,
+.B 1d
+or
+.BR 2w .
+.B \-\-json
+prints every field and the raw hints.
+.TP
+.B clear
+Dismiss every unread notification.
+.TP
+.BR status " [" \-\-json ]
+Unread counts, the lamp's colour and do not disturb.
+.TP
+.B bar
+The waybar module: one JSON line per change.
+.TP
+.BR daemon " [" \-\-replace ]
+Run the daemon in the foreground.
+.B \-\-replace
+takes the name from a running notification daemon that allows it.
+.TP
+.B restart
+Restart the daemon (through systemd when telegraph.service runs it).
+.SH FILES
+.TP
+.I ~/.config/telegraph/config.toml
+Timeouts, the popups' size and place, how long the history keeps things.
+.TP
+.I ~/.config/telegraph/style.css
+CSS over the drawer and the popups.
+.TP
+.I ~/.local/state/telegraph/history.db
+The history (SQLite).
+.TP
+.I ~/.cache/telegraph/images
+Pictures apps sent as pixels.
+.SH ENVIRONMENT
+.BR TELEGRAPH_CONFIG_DIR ,
+.BR TELEGRAPH_STATE_DIR ,
+.BR TELEGRAPH_CACHE_DIR ,
+.B TELEGRAPH_RUNTIME_DIR
+move those folders, for a development build beside an installed one.
+.B TELEGRAPH_NO_BOARD=1
+keeps the daemon from starting the drawer.
+.SH SEE ALSO
+.BR notify\-send (1)

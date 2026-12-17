@@ -1,0 +1,10 @@
+/* Telegraph's lamp for ~/.config/waybar/style.css: dim when nothing is
+   unread, frost for routine ones, amber when one waits on you or while do
+   not disturb holds popups (the bell is crossed out), red only when one
+   needs you, which wins over everything. */
+#custom-telegraph { color: #9ea6b2; }
+#custom-telegraph.frost { color: #88c0d0; }
+#custom-telegraph.amber,
+#custom-telegraph.dnd { color: #ebcb8b; }
+#custom-telegraph.red { color: #ea858e; }
+#custom-telegraph.offline { color: #4c566a; }

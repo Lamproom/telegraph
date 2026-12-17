@@ -1,0 +1,46 @@
+#compdef telegraph
+# zsh completion for telegraph
+
+_telegraph_apps() {
+    local -a apps
+    apps=(${(f)"$(telegraph ls --json --limit 300 2>/dev/null | grep -o '"app": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' | sort -u)"})
+    _describe -t apps 'app' apps
+}
+
+_telegraph() {
+    local -a commands
+    commands=(
+        'toggle:open or close the drawer from the clicked lamp'
+        'show:open the drawer'
+        'hide:close the drawer'
+        'dnd:do not disturb (on, off or toggle)'
+        'ls:the history, newest first'
+        'clear:dismiss every unread notification'
+        'status:unread counts and do not disturb'
+        'bar:the waybar module (JSON lines)'
+        'daemon:run the daemon in the foreground'
+        'restart:restart the daemon and the drawer'
+        'help:show the usage'
+    )
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'telegraph command' commands
+        _arguments '--version[print the version]'
+        return
+    fi
+    case $words[2] in
+        toggle|show) _arguments '--center[open centered on the screen]' ;;
+        dnd) _values 'state' on off toggle ;;
+        ls|list)
+            _arguments \
+                '--app[only this app]:app:_telegraph_apps' \
+                '--since[only this recent, such as 2h]:span:(30m 2h 1d 1w)' \
+                '--unread[only unread ones]' \
+                '--limit[at most this many]:count:' \
+                '--json[print JSON]'
+            ;;
+        status) _arguments '--json[print JSON]' ;;
+        daemon) _arguments '--replace[take the name from the running notification daemon]' ;;
+    esac
+}
+
+_telegraph "$@"

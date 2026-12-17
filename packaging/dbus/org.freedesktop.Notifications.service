@@ -1,0 +1,11 @@
+# D-Bus activation: the first app to notify starts telegraph.service when
+# nothing owns org.freedesktop.Notifications yet. Installed by the packages
+# to /usr/share/dbus-1/services as io.github.nathanielinman.Telegraph.service;
+# for a ~/.local/bin install, copy it to
+# ~/.local/share/dbus-1/services/org.freedesktop.Notifications.service, which
+# the session bus reads before /usr/share (where swaync, dunst and mako keep
+# theirs), and set Exec to the binary's full path.
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=/usr/bin/telegraph daemon
+SystemdService=telegraph.service
