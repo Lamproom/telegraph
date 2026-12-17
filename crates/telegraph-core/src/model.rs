@@ -1,0 +1,418 @@
+//! Notifications as Telegraph keeps them, and what the drawer and the bar
+//! see of the daemon's state.
+
+use serde::{Deserialize, Serialize};
+
+/// The `urgency` hint.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    /// The hint's byte; anything past 2 is critical, a missing hint normal.
+    pub fn from_byte(b: u8) -> Urgency {
+        match b {
+            0 => Urgency::Low,
+            1 => Urgency::Normal,
+            _ => Urgency::Critical,
+        }
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Urgency::Low => "low",
+            Urgency::Normal => "normal",
+            Urgency::Critical => "critical",
+        }
+    }
+}
+
+/// The lamp's color: the most urgent unread notification's.
+///
+/// - `Quiet`: nothing unread.
+/// - `Frost`: unread, routine.
+/// - `Amber`: one waits on you: it asked never to expire, or it stays after
+///   an action (resident), and it still has actions to take.
+/// - `Red`: one needs you now (urgency critical). Nothing else is red.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    Quiet,
+    Frost,
+    Amber,
+    Red,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Quiet => "quiet",
+            Level::Frost => "frost",
+            Level::Amber => "amber",
+            Level::Red => "red",
+        }
+    }
+}
+
+/// Where a notification is in its life. Only `Unread` ones are open: on
+/// the lamp, in the drawer's first view, able to pop up. The rest are
+/// history.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    #[default]
+    Unread,
+    /// You closed it (x, a click on a popup without an action, clear all).
+    Dismissed,
+    /// You took one of its actions.
+    Acted,
+    /// Its app closed it (CloseNotification).
+    Closed,
+    /// A transient one whose popup ran out; it never reached history.
+    Expired,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Unread => "unread",
+            State::Dismissed => "dismissed",
+            State::Acted => "acted",
+            State::Closed => "closed",
+            State::Expired => "expired",
+        }
+    }
+
+    pub fn parse(s: &str) -> State {
+        match s {
+            "dismissed" => State::Dismissed,
+            "acted" => State::Acted,
+            "closed" => State::Closed,
+            "expired" => State::Expired,
+            _ => State::Unread,
+        }
+    }
+}
+
+/// One of a notification's actions: the key goes back to the app, the
+/// label is what the button says. The key `default` is a click on the
+/// notification itself and has no button.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Action {
+    pub key: String,
+    pub label: String,
+}
+
+/// The `actions` argument of Notify: key, label, key, label. An odd one out
+/// at the end has no label and is dropped.
+pub fn actions(flat: &[String]) -> Vec<Action> {
+    flat.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[key, label]| Action {
+            key: key.clone(),
+            label: label.clone(),
+        })
+        .filter(|a| !a.key.is_empty())
+        .collect()
+}
+
+/// A notification.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Note {
+    /// The id the app got back from Notify, unique across restarts.
+    pub id: u32,
+    /// `app_name` as sent.
+    pub app: String,
+    pub summary: String,
+    /// Safe Pango markup ([`crate::markup::sanitize`]).
+    pub body: String,
+    /// `app_icon` as sent: an icon name, a path or a `file://` URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// A picture file: `image-path`, or `image-data` kept as PNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+    pub urgency: Urgency,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_entry: Option<String>,
+    /// `expire_timeout` as sent: -1 the server's default, 0 never, else ms.
+    pub timeout: i32,
+    #[serde(default)]
+    pub resident: bool,
+    #[serde(default)]
+    pub transient: bool,
+    /// The `value` hint, 0 to 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// When it first arrived and when it last changed, in Unix ms.
+    pub at: u64,
+    pub updated: u64,
+    pub state: State,
+    /// Its app can still hear about it: it arrived while this daemon ran.
+    /// A notification from before a restart keeps its text but not its
+    /// actions.
+    #[serde(default)]
+    pub live: bool,
+}
+
+impl Note {
+    /// The lamp color it asks for while unread.
+    pub fn level(&self) -> Level {
+        if self.urgency == Urgency::Critical {
+            Level::Red
+        } else if self.waits() {
+            Level::Amber
+        } else {
+            Level::Frost
+        }
+    }
+
+    /// It waits on you: it asked to stay until you answer (never expire, or
+    /// resident) and has something to answer with.
+    pub fn waits(&self) -> bool {
+        self.live && (self.timeout == 0 || self.resident) && !self.buttons().is_empty()
+    }
+
+    /// The actions that get a button: all but `default`.
+    pub fn buttons(&self) -> Vec<&Action> {
+        self.actions.iter().filter(|a| a.key != "default").collect()
+    }
+
+    pub fn has_default(&self) -> bool {
+        self.actions.iter().any(|a| a.key == "default")
+    }
+
+    pub fn has_action(&self, key: &str) -> bool {
+        self.actions.iter().any(|a| a.key == key)
+    }
+
+    /// The body without markup.
+    pub fn text(&self) -> String {
+        crate::markup::plain(&self.body)
+    }
+
+    /// The name to show for its app: `app_name`, else the desktop entry,
+    /// else "Unknown".
+    pub fn app_name(&self) -> &str {
+        if !self.app.trim().is_empty() {
+            self.app.trim()
+        } else if let Some(d) = self.desktop_entry.as_deref().filter(|d| !d.is_empty()) {
+            d
+        } else {
+            "Unknown"
+        }
+    }
+
+    /// The icon as a file, when it names one.
+    pub fn icon_file(&self) -> Option<std::path::PathBuf> {
+        let icon = self.icon.as_deref()?.trim();
+        let path = icon.strip_prefix("file://").unwrap_or(icon);
+        path.starts_with('/').then(|| path.into())
+    }
+
+    /// The icon as a theme name: `app_icon` when it is not a file, else the
+    /// desktop entry.
+    pub fn icon_name(&self) -> Option<&str> {
+        let icon = self
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|i| !i.is_empty());
+        match icon {
+            Some(i) if !i.starts_with('/') && !i.starts_with("file://") => Some(i),
+            _ => self
+                .desktop_entry
+                .as_deref()
+                .filter(|d| !d.is_empty() && !d.contains('/')),
+        }
+    }
+}
+
+/// The hints Telegraph acts on. Every hint, these included, is kept in the
+/// history as sent (`raw`), apart from pixel data.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hints {
+    pub urgency: Option<u8>,
+    pub category: Option<String>,
+    pub desktop_entry: Option<String>,
+    /// `image-path` (or the older `image_path`).
+    pub image_path: Option<String>,
+    /// `image-data` saved as a file, by the daemon.
+    pub image_file: Option<String>,
+    pub transient: bool,
+    pub resident: bool,
+    pub value: Option<i32>,
+    /// Every hint as JSON, for the history.
+    pub raw: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A Notify call, as the desk takes it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Incoming {
+    pub app: String,
+    pub replaces: u32,
+    pub icon: String,
+    pub summary: String,
+    /// As sent; the desk sanitizes it.
+    pub body: String,
+    /// Key, label, key, label.
+    pub actions: Vec<String>,
+    pub hints: Hints,
+    pub timeout: i32,
+}
+
+/// A popup on screen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Shown {
+    pub note: Note,
+    /// When it leaves the screen, in Unix ms; `None` for one that stays
+    /// until you answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// The pointer is on it: its clock is stopped.
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// What the drawer and the popups draw.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Snapshot {
+    pub dnd: bool,
+    pub level: Level,
+    /// Open notifications, and of those the critical ones.
+    pub unread: u32,
+    pub needs_you: u32,
+    /// Popups, top first.
+    pub popups: Vec<Shown>,
+    /// Open notifications, newest first; the most recent
+    /// [`SNAPSHOT_NOTES`] of them.
+    pub notes: Vec<Note>,
+}
+
+/// How many open notifications a snapshot carries. The rest are in the
+/// history, which the drawer reads itself.
+pub const SNAPSHOT_NOTES: usize = 200;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note() -> Note {
+        Note {
+            id: 1,
+            app: "Slack".into(),
+            summary: "s".into(),
+            body: String::new(),
+            icon: None,
+            image: None,
+            actions: vec![],
+            urgency: Urgency::Normal,
+            category: None,
+            desktop_entry: None,
+            timeout: -1,
+            resident: false,
+            transient: false,
+            progress: None,
+            at: 0,
+            updated: 0,
+            state: State::Unread,
+            live: true,
+        }
+    }
+
+    #[test]
+    fn levels() {
+        let n = note();
+        assert_eq!(n.level(), Level::Frost);
+        let low = Note {
+            urgency: Urgency::Low,
+            ..note()
+        };
+        assert_eq!(low.level(), Level::Frost);
+        let crit = Note {
+            urgency: Urgency::Critical,
+            ..note()
+        };
+        assert_eq!(crit.level(), Level::Red);
+        let asks = Note {
+            timeout: 0,
+            actions: actions(&["allow".into(), "Allow".into()]),
+            ..note()
+        };
+        assert_eq!(asks.level(), Level::Amber);
+        // Nothing to answer with, or nobody listening: routine.
+        let sticky = Note {
+            timeout: 0,
+            ..note()
+        };
+        assert_eq!(sticky.level(), Level::Frost);
+        let gone = Note {
+            live: false,
+            ..asks.clone()
+        };
+        assert_eq!(gone.level(), Level::Frost);
+        assert!(Level::Red > Level::Amber && Level::Amber > Level::Frost);
+    }
+
+    #[test]
+    fn action_pairs() {
+        let a = actions(&[
+            "default".into(),
+            "".into(),
+            "join".into(),
+            "Join".into(),
+            "odd".into(),
+        ]);
+        assert_eq!(a.len(), 2);
+        let n = Note {
+            actions: a,
+            ..note()
+        };
+        assert!(n.has_default());
+        assert_eq!(n.buttons().len(), 1);
+    }
+
+    #[test]
+    fn icons() {
+        let n = Note {
+            icon: Some("file:///usr/share/x.png".into()),
+            desktop_entry: Some("slack".into()),
+            ..note()
+        };
+        assert_eq!(n.icon_file(), Some("/usr/share/x.png".into()));
+        assert_eq!(n.icon_name(), Some("slack"));
+        let n = Note {
+            icon: Some("dialog-information".into()),
+            ..note()
+        };
+        assert_eq!(n.icon_name(), Some("dialog-information"));
+        assert_eq!(n.icon_file(), None);
+    }
+
+    #[test]
+    fn urgency_bytes() {
+        assert_eq!(Urgency::from_byte(0), Urgency::Low);
+        assert_eq!(Urgency::from_byte(2), Urgency::Critical);
+        assert_eq!(Urgency::from_byte(9), Urgency::Critical);
+        assert_eq!(Urgency::Critical.as_byte(), 2);
+    }
+}

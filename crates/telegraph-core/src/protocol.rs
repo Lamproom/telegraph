@@ -1,0 +1,248 @@
+//! The daemon socket: newline-delimited JSON, one request per line, the
+//! same shapes as the other Lamproom daemons (`{"cmd":"toggle","anchor":
+//! {...}}`, `{"event":"show",...}`).
+
+use crate::Anchor;
+use crate::model::Snapshot;
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SubKind {
+    /// Snapshots and show/hide events, for the drawer and the popups.
+    Board,
+    /// Waybar JSON lines, already formatted.
+    Bar,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Snapshot,
+    Subscribe {
+        kind: SubKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    Toggle {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
+    Show {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
+    Hide,
+    /// You closed a notification (a popup's x, the drawer's `x`).
+    Dismiss {
+        id: u32,
+    },
+    /// You took one of its actions (`default` is a click on it).
+    Invoke {
+        id: u32,
+        action: String,
+    },
+    /// The pointer entered or left a popup.
+    Hover {
+        id: u32,
+        on: bool,
+    },
+    /// Dismisses every open notification.
+    ClearAll,
+    /// Turns do not disturb on or off; `null` flips it.
+    Dnd {
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// Stops the daemon, for `telegraph restart`.
+    Quit,
+}
+
+/// The desktop session a click came from, for starting the drawer in it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Session {
+    pub wayland_display: Option<String>,
+    pub hyprland: Option<String>,
+    pub sway: Option<String>,
+    pub niri: Option<String>,
+}
+
+impl Session {
+    const VARS: [&'static str; 4] = [
+        "WAYLAND_DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "SWAYSOCK",
+        "NIRI_SOCKET",
+    ];
+
+    /// This process's session, or `None` outside a Wayland one.
+    pub fn current() -> Option<Session> {
+        let [w, h, s, n] = Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
+        w.is_some().then_some(Session {
+            wayland_display: w,
+            hyprland: h,
+            sway: s,
+            niri: n,
+        })
+    }
+
+    /// The variables to set (or, with `None`, unset) to run something in it.
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
+        let values = [
+            self.wayland_display.as_deref(),
+            self.hyprland.as_deref(),
+            self.sway.as_deref(),
+            self.niri.as_deref(),
+        ];
+        std::array::from_fn(|i| (Self::VARS[i], values[i]))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Box<Snapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Do not disturb after a `dnd` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dnd: Option<bool>,
+    /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+}
+
+impl Reply {
+    pub fn ok() -> Reply {
+        Reply {
+            ok: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn err(e: impl ToString) -> Reply {
+        Reply {
+            ok: false,
+            error: Some(e.to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Snapshot {
+        snapshot: Box<Snapshot>,
+    },
+    Show {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+    },
+    Toggle {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+    },
+    Hide,
+    /// The daemon is going away for good: the drawer exits too.
+    Quit,
+}
+
+/// Sends one request and reads one reply, waiting at most `timeout`.
+pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
+    let path = crate::paths::socket_path();
+    exchange(crate::transport::connect_to(&path, Some(timeout))?, req)
+}
+
+/// Sends one request and reads one reply, with the friendly error when the
+/// daemon is not running.
+pub fn request(req: &Request) -> Result<Reply> {
+    let s = crate::transport::connect()?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    exchange(s, req)
+}
+
+fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    s.write_all(line.as_bytes())?;
+    let mut reader = BufReader::new(s);
+    let mut out = String::new();
+    reader.read_line(&mut out).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            anyhow!("the daemon did not answer")
+        }
+        _ => e.into(),
+    })?;
+    serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
+}
+
+/// The request that subscribes, as one line with its newline.
+pub fn subscribe_line(kind: SubKind) -> String {
+    let mut line = serde_json::to_string(&Request::Subscribe {
+        kind,
+        version: Some(crate::version()),
+    })
+    .expect("a request always serializes");
+    line.push('\n');
+    line
+}
+
+/// Subscribes and yields raw lines until the daemon goes away.
+pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Result<String>>> {
+    let mut s = crate::transport::connect()?;
+    s.write_all(subscribe_line(kind).as_bytes())?;
+    Ok(BufReader::new(s).lines())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_shapes() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"toggle"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Toggle {
+                anchor: None,
+                session: None
+            }
+        );
+        let s = serde_json::to_string(&Request::Invoke {
+            id: 4,
+            action: "default".into(),
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"invoke","id":4,"action":"default"}"#);
+        let r: Request = serde_json::from_str(r#"{"cmd":"dnd"}"#).unwrap();
+        assert_eq!(r, Request::Dnd { on: None });
+        let s = serde_json::to_string(&Request::ClearAll).unwrap();
+        assert_eq!(s, r#"{"cmd":"clear_all"}"#);
+    }
+
+    #[test]
+    fn event_shapes() {
+        assert_eq!(
+            serde_json::to_string(&Event::Hide).unwrap(),
+            r#"{"event":"hide"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Reply::ok()).unwrap(),
+            r#"{"ok":true}"#
+        );
+    }
+}
