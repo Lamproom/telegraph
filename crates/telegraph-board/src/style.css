@@ -1,0 +1,71 @@
+/* Telegraph's own widgets. Everything every drawer has (the window, the
+   panel, the header, the tabs, the notice line, the footer, tiles, chips,
+   scrollbars) is bar-anchor's look, and the colors are its @ba_ tokens.
+   Override anything for every drawer in ~/.config/bar-anchor/style.css, or
+   for Telegraph alone (the popups too) in ~/.config/telegraph/style.css. */
+
+/* ---- the drawer's list ---- */
+.chips flowboxchild { padding: 0; min-width: 0; min-height: 0; }
+button.chip {
+  background: transparent;
+  border: 1px solid @ba_border;
+  border-radius: 999px;
+  box-shadow: none;
+  color: @ba_dim;
+  min-height: 0;
+  min-width: 0;
+  padding: 2px 9px;
+  font-size: 11px;
+}
+button.chip:hover { background: @ba_tile_hover; color: @ba_fg; }
+button.chip.active { background: alpha(@ba_accent, 0.16); border-color: alpha(@ba_accent, 0.45); color: @ba_fg; }
+.count { font-size: 11px; }
+.actions button.active { border-color: @ba_caution; color: @ba_caution; }
+
+.group { margin-top: 6px; }
+.group:first-child { margin-top: 0; }
+.group button.flat-chip { font-size: 10.5px; padding: 0 8px; min-height: 0; }
+.note .name { font-size: 13px; }
+.note .time { font-feature-settings: "tnum"; }
+.note .sub { font-size: 11.5px; }
+.note.read { opacity: 0.72; }
+.note .pic.glyph, .popup .pic.glyph { color: @ba_dim; font-size: 18px; }
+
+/* The x on a tile or a popup. */
+button.close {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @ba_dim;
+  min-height: 0;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: 13px;
+}
+button.close:hover { color: @ba_fg; background: @ba_tile_hover; }
+
+progressbar.value trough { min-height: 4px; border-radius: 2px; background: @ba_track; border: none; }
+progressbar.value progress { min-height: 4px; border-radius: 2px; background: @ba_accent; border: none; }
+
+/* ---- the popups ---- */
+window.popups { background: transparent; }
+.stack { padding: 2px 14px 18px 14px; }
+.popup {
+  background: @ba_panel;
+  border: 1px solid @ba_border;
+  border-left: 3px solid alpha(@ba_frost, 0.75);
+  border-radius: 13px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  padding: 10px 10px 10px 12px;
+  transition: background-color 200ms;
+}
+.popup:hover { background: mix(@ba_panel, @ba_tile_hover, 0.6); }
+.popup.caution { border-left-color: @ba_caution; }
+.popup.stop { border-left-color: @ba_stop; background: mix(@ba_panel, @ba_stop, 0.08); }
+.popup.low { border-left-color: @ba_border; }
+.popup.low .summary, .popup.low .body { color: @ba_dim; }
+.popup .app { color: @ba_dim; font-size: 10px; font-weight: bold; letter-spacing: 1px; }
+.popup .summary { font-weight: bold; font-size: 13.5px; color: @ba_bright; }
+.popup .body { color: @ba_fg; font-size: 12.5px; }
+.popup .pic.glyph { font-size: 26px; }
+.popup .actions button { font-size: 12px; padding: 4px 10px; }

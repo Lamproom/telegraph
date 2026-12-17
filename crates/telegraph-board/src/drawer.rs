@@ -1,0 +1,1047 @@
+//! The drawer: what came in, grouped by app, from the bar's lamp.
+//!
+//! Three views: Unread (everything still open), Waiting (the ones that need
+//! you or wait for an answer) and History (the last 30 days from the
+//! store, read here off the GTK thread). A search and a chip per app
+//! narrow any of them. The keys are bar-anchor's convention plus j and k to
+//! move, Enter to open, x to dismiss, d for do not disturb and c twice to
+//! clear everything.
+
+use crate::card::{self, BELL, BELL_OFF, CLOSE, Errors, describe, set_class};
+use crate::popups::Popups;
+use bar_anchor::Anchor;
+use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
+use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::link::Link;
+use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Tone, label};
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Instant;
+use telegraph_core::config::Config;
+use telegraph_core::model::{Level, Note, Snapshot, State};
+use telegraph_core::protocol::{Event, Request};
+
+pub enum Msg {
+    /// Another app's drawer opened: close this one.
+    OtherDrawerOpened,
+    /// The daemon's subscription: up again, an event, or gone.
+    Link(Link<Event>),
+    ConfigChanged,
+    /// A command failed; say why.
+    Error(String),
+    /// The history for a search, read off the GTK thread.
+    History {
+        key: String,
+        notes: Vec<Note>,
+    },
+}
+
+/// Telegraph's own widgets, over bar-anchor's look.
+pub const APP_CSS: &str = include_str!("style.css");
+
+/// How far back the History view reaches.
+const HISTORY_DAYS: u64 = 30;
+/// Most rows the History view shows.
+const HISTORY_ROWS: usize = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Unread,
+    Waiting,
+    History,
+}
+
+impl View {
+    const ALL: [View; 3] = [View::Unread, View::Waiting, View::History];
+
+    fn label(self) -> &'static str {
+        match self {
+            View::Unread => "Unread",
+            View::Waiting => "Waiting",
+            View::History => "History",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<View> {
+        match s {
+            "unread" => Some(View::Unread),
+            "waiting" => Some(View::Waiting),
+            "history" => Some(View::History),
+            _ => None,
+        }
+    }
+}
+
+/// It needs you or waits on an answer: red or amber.
+fn waiting(n: &Note) -> bool {
+    n.level() >= Level::Amber
+}
+
+/// Every word of `query` is in its app, summary or body, any case.
+fn matches(n: &Note, query: &str) -> bool {
+    let hay = format!("{} {} {}", n.app_name(), n.summary, n.text()).to_lowercase();
+    query
+        .split_whitespace()
+        .all(|w| hay.contains(&w.to_lowercase()))
+}
+
+/// Notes grouped by app, the app with the newest first, newest first in
+/// each.
+fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
+    let mut out: Vec<(String, Vec<&Note>)> = vec![];
+    let mut sorted: Vec<&Note> = notes.iter().collect();
+    sorted.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    for n in sorted {
+        let app = n.app_name().to_string();
+        match out.iter_mut().find(|(a, _)| *a == app) {
+            Some((_, list)) => list.push(n),
+            None => out.push((app, vec![n])),
+        }
+    }
+    out
+}
+
+struct Tile {
+    id: u32,
+    root: gtk::Box,
+}
+
+pub struct Board {
+    pub drawer: Rc<Drawer>,
+    pub popups: Rc<Popups>,
+    tx: async_channel::Sender<Msg>,
+    errors: Errors,
+    snap: RefCell<Option<Snapshot>>,
+    cfg: RefCell<Config>,
+    online: Cell<bool>,
+
+    header: Header,
+    notice: Notice,
+    tabs: Tabs<View>,
+    view: Cell<View>,
+    search: gtk::SearchEntry,
+    query: RefCell<String>,
+    chips: gtk::FlowBox,
+    app: RefCell<Option<String>>,
+    count: gtk::Label,
+    dnd: gtk::Button,
+    clear: gtk::Button,
+    scroll: gtk::ScrolledWindow,
+    list: gtk::Box,
+    panel: gtk::Box,
+
+    tiles: RefCell<Vec<Tile>>,
+    selected: Cell<Option<u32>>,
+    /// What the list was last drawn from, so a snapshot that changes
+    /// nothing shown leaves it (and its scroll and hover) alone.
+    rendered: RefCell<String>,
+    /// The history, and the search it answers.
+    history: RefCell<Vec<Note>>,
+    history_key: RefCell<String>,
+    history_wanted: RefCell<String>,
+    again: RefCell<Again>,
+    /// Drawing a screenshot: the history comes from the snapshot.
+    shooting: Cell<bool>,
+}
+
+impl Board {
+    /// `layer` false draws into plain windows, for screenshots.
+    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, layer: bool) -> Rc<Board> {
+        let (cfg, cfg_error) = Config::load();
+        let (etx, erx) = async_channel::unbounded::<String>();
+        {
+            let tx = tx.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(e) = erx.recv().await {
+                    if tx.send(Msg::Error(e)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+
+        let header = Header::new("TELEGRAPH");
+        header.lamp.set_text(BELL);
+        header.set_tone(Status::Idle, "quiet");
+        let notice = Notice::new();
+        notice
+            .widget()
+            .set_accessible_role(gtk::AccessibleRole::Alert);
+        if let Some(e) = cfg_error {
+            notice.set_standing(Some((
+                &format!("Config problem, using defaults: {e}"),
+                Tone::Error,
+            )));
+        }
+
+        let items: Vec<(View, &str)> = View::ALL.iter().map(|v| (*v, v.label())).collect();
+        let tabs = Tabs::new(&items, false);
+        tabs.select(View::Unread);
+
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Search 30 days of notifications"));
+        search.add_css_class("search");
+        search.set_hexpand(true);
+        search.update_property(&[gtk::accessible::Property::Label("Search")]);
+
+        let chips = gtk::FlowBox::builder()
+            .accessible_role(gtk::AccessibleRole::Group)
+            .build();
+        chips.set_selection_mode(gtk::SelectionMode::None);
+        chips.set_max_children_per_line(12);
+        chips.set_row_spacing(5);
+        chips.set_column_spacing(5);
+        chips.set_homogeneous(false);
+        chips.add_css_class("chips");
+
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let count = label("", &["dim", "count"]);
+        count.set_hexpand(true);
+        count.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        line.append(&count);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.add_css_class("actions");
+        let dnd = gtk::Button::with_label(&format!("{BELL_OFF}  Do not disturb"));
+        dnd.set_focus_on_click(false);
+        describe(&dnd, "Hold popups, apart from critical ones (d)");
+        let clear = gtk::Button::with_label("Clear all");
+        clear.set_focus_on_click(false);
+        describe(&clear, "Dismiss every unread notification (c twice)");
+        buttons.append(&dnd);
+        buttons.append(&clear);
+        line.append(&buttons);
+
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        list.add_css_class("notes");
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&list));
+
+        let footer = Footer::new();
+        footer.set_hints(&[
+            ("j/k", "move"),
+            ("\u{23ce}", "open"),
+            ("x", "dismiss"),
+            ("/", "search"),
+            ("d", "quiet"),
+            ("Esc", ""),
+        ]);
+
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        panel.add_css_class("panel");
+        panel.append(&header.root);
+        panel.append(notice.widget());
+        panel.append(tabs.widget());
+        panel.append(&search);
+        panel.append(&chips);
+        panel.append(&line);
+        panel.append(&scroll);
+        panel.append(footer.widget());
+
+        let mut options = Options::new("telegraph", "Telegraph");
+        options.layer &= layer;
+        options.join_drawers = layer;
+        options.plain_size = (cfg.drawer.width as i32 + 48, 900);
+        options.width = cfg.drawer.width;
+        options.max_height = cfg.drawer.max_height;
+        options.gap = cfg.drawer.gap;
+        let drawer = Drawer::new(app, &panel, options);
+        bar_anchor::look::install(
+            drawer.window(),
+            "telegraph",
+            APP_CSS,
+            Some(telegraph_core::paths::style_file()),
+        );
+        bar_anchor::look::set_font(cfg.theme.font.as_deref());
+
+        let popups = Popups::new(app, &cfg, etx.clone(), layer);
+        // The popups share the drawer's look; its stylesheets are the
+        // display's.
+        popups.window().add_css_class("drawer");
+        popups.window().add_css_class("telegraph");
+
+        let b = Rc::new(Board {
+            drawer,
+            popups,
+            tx,
+            errors: etx,
+            snap: RefCell::new(None),
+            cfg: RefCell::new(cfg),
+            online: Cell::new(false),
+            header,
+            notice,
+            tabs,
+            view: Cell::new(View::Unread),
+            search,
+            query: RefCell::new(String::new()),
+            chips,
+            app: RefCell::new(None),
+            count,
+            dnd,
+            clear,
+            scroll,
+            list,
+            panel,
+            tiles: RefCell::new(vec![]),
+            selected: Cell::new(None),
+            rendered: RefCell::new(String::new()),
+            history: RefCell::new(vec![]),
+            history_key: RefCell::new(String::new()),
+            history_wanted: RefCell::new(String::new()),
+            again: RefCell::new(Again::default()),
+            shooting: Cell::new(!layer),
+        });
+        b.connect();
+        b
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        self.tabs.connect_selected(move |v| {
+            if let Some(b) = w.upgrade() {
+                b.set_view(v);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.search.connect_search_changed(move |e| {
+            if let Some(b) = w.upgrade() {
+                *b.query.borrow_mut() = e.text().trim().to_string();
+                b.render();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.search.connect_stop_search(move |e| {
+            e.set_text("");
+            if let Some(b) = w.upgrade() {
+                GtkWindowExt::set_focus(b.drawer.window(), None::<&gtk::Widget>);
+            }
+        });
+        // Enter in the search opens the first match.
+        let w = Rc::downgrade(self);
+        self.search.connect_activate(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.open_selected();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.dnd.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.send(Request::Dnd { on: None });
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.clear.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.send(Request::ClearAll);
+            }
+        });
+        let w = Rc::downgrade(self);
+        keys::attach(self.drawer.window(), move |press| match w.upgrade() {
+            Some(b) => b.key(press),
+            None => glib::Propagation::Proceed,
+        });
+    }
+
+    fn send(&self, req: Request) {
+        card::send(&self.errors, req);
+    }
+
+    pub fn handle(self: &Rc<Self>, msg: Msg) {
+        match msg {
+            Msg::OtherDrawerOpened => {
+                self.drawer.close(Close::OtherDrawer);
+            }
+            Msg::Link(Link::Up) => {
+                self.drawer.reconnected();
+            }
+            Msg::Link(Link::Down) => {
+                // Nothing says what may be on screen until the daemon is
+                // back: every popup goes.
+                self.popups.clear();
+                self.online.set(false);
+                self.notice.set_offline(Some(
+                    "Telegraph's daemon is not running. Notifications start it again.",
+                ));
+            }
+            Msg::Link(Link::Event(e)) => self.event(e),
+            Msg::ConfigChanged => {
+                let cfg = match Config::load() {
+                    (cfg, None) => {
+                        self.notice.set_standing(None);
+                        cfg
+                    }
+                    (_, Some(e)) => {
+                        self.notice.set_standing(Some((
+                            &format!("Config problem, not applied: {e}"),
+                            Tone::Error,
+                        )));
+                        self.cfg.borrow().clone()
+                    }
+                };
+                bar_anchor::look::set_font(cfg.theme.font.as_deref());
+                self.drawer
+                    .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
+                self.popups.set_config(&cfg);
+                *self.cfg.borrow_mut() = cfg;
+            }
+            Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
+            Msg::History { key, notes } => {
+                if key == *self.history_wanted.borrow() {
+                    *self.history.borrow_mut() = notes;
+                    *self.history_key.borrow_mut() = key;
+                    self.rendered.borrow_mut().clear();
+                    self.render();
+                }
+            }
+        }
+    }
+
+    fn event(self: &Rc<Self>, e: Event) {
+        match e {
+            Event::Snapshot { snapshot } => self.load(*snapshot),
+            Event::Show { anchor } => self.show(anchor),
+            Event::Toggle { anchor } => match self.drawer.toggle(true) {
+                ToggleAction::Hide => self.hide(),
+                ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
+                ToggleAction::Ignore => {}
+            },
+            Event::Hide => self.hide(),
+            // The daemon is going away: so does everything it drew.
+            Event::Quit => {
+                self.popups.clear();
+                self.drawer.exit(0);
+            }
+        }
+    }
+
+    /// A new state from the daemon: the popups follow it at once, the
+    /// drawer when it is open.
+    pub fn load(self: &Rc<Self>, s: Snapshot) {
+        if !self.online.replace(true) {
+            self.notice.set_offline(None);
+        }
+        self.popups.show(&s.popups);
+        if self.shooting.get() {
+            *self.history.borrow_mut() = s.notes.clone();
+        }
+        *self.snap.borrow_mut() = Some(s);
+        if self.drawer.is_open() {
+            self.render();
+        }
+    }
+
+    pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        let w = Rc::downgrade(self);
+        let opening = self.drawer.open(anchor, move |_| {
+            if let Some(b) = w.upgrade() {
+                b.render();
+            }
+        });
+        if opening == Opening::Fresh {
+            // A fresh open starts at the top, on Unread unless it is empty
+            // and something waits.
+            self.selected.set(None);
+            self.scroll.vadjustment().set_value(0.0);
+            self.rendered.borrow_mut().clear();
+            self.render();
+        }
+    }
+
+    fn hide(self: &Rc<Self>) {
+        self.drawer.close(Close::Asked);
+    }
+
+    pub fn set_view(self: &Rc<Self>, v: View) {
+        self.view.set(v);
+        self.tabs.select(v);
+        *self.app.borrow_mut() = None;
+        self.selected.set(None);
+        self.scroll.vadjustment().set_value(0.0);
+        self.render();
+    }
+
+    fn search_active(&self) -> bool {
+        self.search.has_focus() || !self.search.text().is_empty()
+    }
+
+    /// The notes the current view shows before the app chip, newest first.
+    fn base(&self) -> Vec<Note> {
+        let snap = self.snap.borrow();
+        let query = self.query.borrow();
+        let notes: Vec<Note> = match self.view.get() {
+            View::Unread => snap.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
+            View::Waiting => snap
+                .as_ref()
+                .map(|s| s.notes.iter().filter(|n| waiting(n)).cloned().collect())
+                .unwrap_or_default(),
+            View::History => self.history.borrow().clone(),
+        };
+        notes
+            .into_iter()
+            .filter(|n| query.is_empty() || matches(n, &query))
+            .collect()
+    }
+
+    /// The notes on screen, in the order the list shows them.
+    fn shown(&self) -> Vec<Note> {
+        let app = self.app.borrow().clone();
+        let base: Vec<Note> = self
+            .base()
+            .into_iter()
+            .filter(|n| app.as_deref().is_none_or(|a| n.app_name() == a))
+            .collect();
+        groups(&base)
+            .into_iter()
+            .flat_map(|(_, list)| list.into_iter().cloned())
+            .collect()
+    }
+
+    /// Asks for the history matching the search, when it is not what is
+    /// already there.
+    fn want_history(&self) {
+        if self.shooting.get() {
+            return;
+        }
+        let query = self.query.borrow().clone();
+        let unread = self.snap.borrow().as_ref().map(|s| s.unread).unwrap_or(0);
+        // A new notification or a dismiss changes the history too.
+        let stamp = self
+            .snap
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.notes.iter().map(|n| n.updated).max())
+            .unwrap_or(0);
+        let key = format!("{query}\u{1f}{unread}\u{1f}{stamp}");
+        if *self.history_key.borrow() == key || *self.history_wanted.borrow() == key {
+            return;
+        }
+        *self.history_wanted.borrow_mut() = key.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let since = telegraph_core::now_ms().saturating_sub(HISTORY_DAYS * 86_400_000);
+            let q = telegraph_core::store::Query {
+                since: Some(since),
+                text: Some(query).filter(|q| !q.is_empty()),
+                limit: HISTORY_ROWS,
+                ..Default::default()
+            };
+            let notes =
+                match telegraph_core::store::Store::open_read(&telegraph_core::paths::db_file()) {
+                    Ok(Some(store)) => match store.query(&q) {
+                        Ok(rows) => rows.into_iter().map(|r| r.note).collect(),
+                        Err(e) => {
+                            let _ = tx.send_blocking(Msg::Error(format!("history: {e:#}")));
+                            vec![]
+                        }
+                    },
+                    Ok(None) => vec![],
+                    Err(e) => {
+                        let _ = tx.send_blocking(Msg::Error(format!("history: {e:#}")));
+                        vec![]
+                    }
+                };
+            let _ = tx.send_blocking(Msg::History { key, notes });
+        });
+    }
+
+    fn render(self: &Rc<Self>) {
+        let snap = self.snap.borrow().clone();
+        let Some(s) = snap else {
+            self.header.set_sub("waiting for the daemon");
+            return;
+        };
+        if self.view.get() == View::History {
+            self.want_history();
+        }
+        self.render_header(&s);
+
+        let waiting_n = s.notes.iter().filter(|n| waiting(n)).count() as u32;
+        self.tabs
+            .set_badge(View::Unread, (s.unread > 0).then_some(s.unread), false);
+        self.tabs.set_badge(
+            View::Waiting,
+            (waiting_n > 0).then_some(waiting_n),
+            s.needs_you > 0,
+        );
+        set_class(&self.dnd, "active", s.dnd);
+        describe(
+            &self.dnd,
+            if s.dnd {
+                "Do not disturb is on: popups are held, apart from critical ones (d)"
+            } else {
+                "Hold popups, apart from critical ones (d)"
+            },
+        );
+        self.clear.set_sensitive(s.unread > 0);
+
+        self.render_chips();
+        let shown = self.shown();
+        let mut sig = format!("{:?}|{:?}|", self.view.get(), self.app.borrow());
+        for n in &shown {
+            sig.push_str(&format!("{}:{}:{:?}:{},", n.id, n.updated, n.state, n.live));
+        }
+        let apps = {
+            let mut a: Vec<&str> = shown.iter().map(|n| n.app_name()).collect();
+            a.sort();
+            a.dedup();
+            a.len()
+        };
+        self.count.set_text(&match (shown.len(), apps) {
+            (0, _) => String::new(),
+            (1, _) => "1 notification".into(),
+            (n, 1) => format!("{n} notifications"),
+            (n, a) => format!("{n} notifications from {a} apps"),
+        });
+        if *self.rendered.borrow() != sig {
+            *self.rendered.borrow_mut() = sig;
+            self.build_list(&shown);
+        }
+        // The selection stays on its notification, or the nearest one.
+        if let Some(id) = self.selected.get()
+            && !shown.iter().any(|n| n.id == id)
+        {
+            self.selected.set(None);
+        }
+        self.mark_selected();
+    }
+
+    fn render_header(&self, s: &Snapshot) {
+        self.header
+            .lamp
+            .set_text(if s.dnd { BELL_OFF } else { BELL });
+        let (status, chip) = match s.level {
+            Level::Red => (Status::Stop, "needs you"),
+            Level::Amber => (Status::Caution, "waiting"),
+            Level::Frost => (Status::Frost, "unread"),
+            Level::Quiet => (Status::Idle, "quiet"),
+        };
+        let (status, chip) = if s.dnd && s.level < Level::Red {
+            (Status::Caution, "do not disturb")
+        } else {
+            (status, chip)
+        };
+        self.header.set_tone(status, chip);
+        let mut sub = match s.unread {
+            0 => "nothing unread".to_string(),
+            1 => "1 unread".to_string(),
+            n => format!("{n} unread"),
+        };
+        if s.needs_you > 0 {
+            sub.push_str(&format!(" \u{b7} {} need you", s.needs_you));
+        }
+        if s.dnd {
+            sub.push_str(" \u{b7} popups held");
+        }
+        self.header.set_sub(&sub);
+    }
+
+    /// A chip per app in the view, with its count, and All.
+    fn render_chips(self: &Rc<Self>) {
+        let base = self.base();
+        let mut apps: Vec<(String, usize)> = vec![];
+        for (app, list) in groups(&base) {
+            apps.push((app, list.len()));
+        }
+        let picked = self.app.borrow().clone();
+        if picked
+            .as_deref()
+            .is_some_and(|p| !apps.iter().any(|(a, _)| a == p))
+        {
+            *self.app.borrow_mut() = None;
+        }
+        let picked = self.app.borrow().clone();
+        while let Some(c) = self.chips.first_child() {
+            self.chips.remove(&c);
+        }
+        if apps.len() < 2 {
+            self.chips.set_visible(false);
+            return;
+        }
+        self.chips.set_visible(true);
+        let all = std::iter::once((None, format!("All {}", base.len())));
+        let each = apps
+            .iter()
+            .map(|(a, n)| (Some(a.clone()), format!("{a} {n}")));
+        for (app, text) in all.chain(each) {
+            let b = gtk::Button::with_label(&text);
+            b.add_css_class("chip");
+            b.set_focus_on_click(false);
+            set_class(&b, "active", app == picked);
+            let w = Rc::downgrade(self);
+            b.connect_clicked(move |_| {
+                if let Some(d) = w.upgrade() {
+                    *d.app.borrow_mut() = app.clone();
+                    d.selected.set(None);
+                    d.render();
+                }
+            });
+            let child = gtk::FlowBoxChild::builder()
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .build();
+            child.set_focusable(false);
+            child.set_child(Some(&b));
+            self.chips.insert(&child, -1);
+        }
+    }
+
+    fn build_list(self: &Rc<Self>, shown: &[Note]) {
+        widgets::clear(&self.list);
+        self.tiles.borrow_mut().clear();
+        if shown.is_empty() {
+            let text = match (self.view.get(), self.query.borrow().is_empty()) {
+                (_, false) => "Nothing matches.",
+                (View::Unread, true) => "Nothing unread. New notifications land here.",
+                (View::Waiting, true) => "Nothing waits on you.",
+                (View::History, true) => "No notifications in the last 30 days.",
+            };
+            self.list.append(&widgets::empty(text));
+            return;
+        }
+        let history = self.view.get() == View::History;
+        let now = telegraph_core::now_ms();
+        for (app, notes) in groups(shown) {
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            head.add_css_class("group");
+            let name = label(&app.to_uppercase(), &["section"]);
+            name.set_hexpand(true);
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            head.append(&name);
+            let open: Vec<u32> = notes
+                .iter()
+                .filter(|n| n.state == State::Unread)
+                .map(|n| n.id)
+                .collect();
+            if !history && open.len() > 1 {
+                let b = gtk::Button::with_label(&format!("Dismiss {}", open.len()));
+                b.add_css_class("flat-chip");
+                b.set_focus_on_click(false);
+                describe(&b, &format!("Dismiss every notification from {app}"));
+                let errors = self.errors.clone();
+                b.connect_clicked(move |_| {
+                    for id in &open {
+                        card::send(&errors, Request::Dismiss { id: *id });
+                    }
+                });
+                head.append(&b);
+            }
+            self.list.append(&head);
+            for n in notes {
+                let tile = self.tile(n, now, history);
+                self.list.append(&tile);
+                self.tiles.borrow_mut().push(Tile {
+                    id: n.id,
+                    root: tile,
+                });
+            }
+        }
+    }
+
+    fn tile(self: &Rc<Self>, n: &Note, now: u64, history: bool) -> gtk::Box {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        root.add_css_class("tile");
+        root.add_css_class("note");
+        if let Some(c) = card::level_class(n.level()).filter(|_| n.state == State::Unread) {
+            root.add_css_class(c);
+        }
+        if n.state != State::Unread {
+            root.add_css_class("read");
+        }
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        top.append(&card::picture(n, 28));
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let summary = card::summary(n, 2);
+        summary.add_css_class("name");
+        summary.set_hexpand(true);
+        head.append(&summary);
+        if history && n.state != State::Unread {
+            head.append(&label(n.state.as_str(), &["badge"]));
+        }
+        let when = if history {
+            telegraph_core::time::stamp(now, n.updated)
+        } else {
+            telegraph_core::time::ago(now, n.updated)
+        };
+        let time = label(&when, &["sub", "time"]);
+        time.set_valign(gtk::Align::Start);
+        head.append(&time);
+        text.append(&head);
+        if let Some(b) = card::body(n, 3) {
+            b.add_css_class("sub");
+            text.append(&b);
+        }
+        top.append(&text);
+        if n.state == State::Unread {
+            let close = gtk::Button::with_label(CLOSE);
+            close.add_css_class("close");
+            close.set_focus_on_click(false);
+            close.set_valign(gtk::Align::Start);
+            describe(&close, "Dismiss (x)");
+            let (errors, id) = (self.errors.clone(), n.id);
+            close.connect_clicked(move |_| card::send(&errors, Request::Dismiss { id }));
+            top.append(&close);
+        }
+        root.append(&top);
+        if let Some(p) = card::progress(n) {
+            root.append(&p);
+        }
+        if n.state == State::Unread {
+            let w = Rc::downgrade(self);
+            let after = move || {
+                if let Some(b) = w.upgrade() {
+                    b.hide();
+                }
+            };
+            if let Some(row) = card::actions(n, &self.errors, after) {
+                root.append(&row);
+            }
+        }
+        if n.state == State::Unread && n.live && n.has_default() {
+            root.set_cursor_from_name(Some("pointer"));
+            let click = gtk::GestureClick::new();
+            let (w, id) = (Rc::downgrade(self), n.id);
+            click.connect_released(move |_, _, _, _| {
+                if let Some(b) = w.upgrade() {
+                    b.selected.set(Some(id));
+                    b.open_selected();
+                }
+            });
+            root.add_controller(click);
+        }
+        root
+    }
+
+    fn mark_selected(&self) {
+        let sel = self.selected.get();
+        for t in self.tiles.borrow().iter() {
+            set_class(&t.root, "selected", Some(t.id) == sel);
+        }
+    }
+
+    /// Moves the selection by `by` and scrolls it into view.
+    fn step(&self, by: i32) {
+        let ids: Vec<u32> = self.tiles.borrow().iter().map(|t| t.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let at = self
+            .selected
+            .get()
+            .and_then(|id| ids.iter().position(|i| *i == id));
+        let next = match at {
+            None if by > 0 => 0,
+            None => ids.len() - 1,
+            Some(i) => (i as i32 + by).clamp(0, ids.len() as i32 - 1) as usize,
+        };
+        self.selected.set(Some(ids[next]));
+        self.mark_selected();
+        if let Some(t) = self.tiles.borrow().get(next)
+            && let Some(r) = t.root.compute_bounds(&self.list)
+        {
+            let adj = self.scroll.vadjustment();
+            let top = r.y() as f64 - 28.0;
+            let bottom = (r.y() + r.height()) as f64 + 8.0;
+            adj.set_value(widgets::reveal(adj.value(), adj.page_size(), top, bottom));
+        }
+    }
+
+    fn selected_note(&self) -> Option<Note> {
+        let shown = self.shown();
+        match self.selected.get() {
+            Some(id) => shown.into_iter().find(|n| n.id == id),
+            // With nothing picked, Enter takes the first.
+            None => shown.into_iter().next(),
+        }
+    }
+
+    /// Its default action, and the drawer closes for the app it brings up.
+    fn open_selected(self: &Rc<Self>) {
+        let Some(n) = self.selected_note() else {
+            return;
+        };
+        if n.state != State::Unread {
+            return;
+        }
+        if !n.live {
+            self.notice.flash(
+                &format!(
+                    "{} sent this before Telegraph last started and no longer listens for it",
+                    n.app_name()
+                ),
+                Tone::Info,
+                Tone::Info.lasts(),
+            );
+            return;
+        }
+        if !n.has_default() {
+            let what = match n.buttons().len() {
+                0 => format!("{} gave this no action", n.app_name()),
+                _ => "Pick one of its buttons".to_string(),
+            };
+            self.notice.flash(&what, Tone::Info, Tone::Info.lasts());
+            return;
+        }
+        self.send(Request::Invoke {
+            id: n.id,
+            action: "default".into(),
+        });
+        self.hide();
+    }
+
+    fn dismiss_selected(&self) {
+        let Some(n) = self.selected_note() else {
+            return;
+        };
+        if n.state != State::Unread {
+            return;
+        }
+        // The selection moves to the next one before the list changes.
+        let ids: Vec<u32> = self.tiles.borrow().iter().map(|t| t.id).collect();
+        if let Some(i) = ids.iter().position(|id| *id == n.id) {
+            let next = ids
+                .get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|j| ids.get(j)));
+            self.selected.set(next.copied());
+        }
+        self.send(Request::Dismiss { id: n.id });
+    }
+
+    fn nav_keys(&self) -> NavKeys {
+        NavKeys {
+            tabs: View::ALL.len(),
+            filter: true,
+            nested: self.search_active() || self.app.borrow().is_some(),
+            typing: false,
+        }
+    }
+
+    fn key(self: &Rc<Self>, press: Press) -> glib::Propagation {
+        if let Some(nav) = press.nav(self.nav_keys()) {
+            match nav {
+                Nav::Close => {
+                    self.drawer.close(Close::Escape);
+                }
+                Nav::Back if self.search_active() => {
+                    self.search.set_text("");
+                    GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+                }
+                Nav::Back => {
+                    *self.app.borrow_mut() = None;
+                    self.render();
+                }
+                Nav::Tab(i) => {
+                    if let Some(v) = self.tabs.nth(i) {
+                        self.set_view(v);
+                    }
+                }
+                Nav::NextTab | Nav::PrevTab => {
+                    let by = if nav == Nav::NextTab { 1 } else { -1 };
+                    if let Some(v) = self.tabs.step(by) {
+                        self.set_view(v);
+                    }
+                }
+                Nav::Filter => {
+                    self.search.grab_focus();
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        match press.key {
+            gdk::Key::Down => self.step(1),
+            gdk::Key::Up => self.step(-1),
+            gdk::Key::Return | gdk::Key::KP_Enter if press.fresh && !press.in_entry => {
+                self.open_selected()
+            }
+            _ if press.in_entry => return glib::Propagation::Proceed,
+            gdk::Key::j => self.step(1),
+            gdk::Key::k => self.step(-1),
+            gdk::Key::x | gdk::Key::Delete => self.dismiss_selected(),
+            gdk::Key::d => self.send(Request::Dnd { on: None }),
+            gdk::Key::c => {
+                let n = self.snap.borrow().as_ref().map(|s| s.unread).unwrap_or(0);
+                if n == 0 {
+                    return glib::Propagation::Stop;
+                }
+                if self.again.borrow_mut().press("clear", Instant::now()) {
+                    self.send(Request::ClearAll);
+                    self.notice.end_flash();
+                } else {
+                    self.notice.flash(
+                        &format!("Press c again to dismiss all {n} unread"),
+                        Tone::Info,
+                        widgets::AGAIN,
+                    );
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Screenshot mode: opens on `view` and saves the panel.
+    pub fn shoot(self: &Rc<Self>, out: std::path::PathBuf, app: gtk::Application) {
+        self.drawer.spring().settle();
+        card::capture(self.panel.clone().upcast(), out, app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(id: u32, app: &str, updated: u64) -> Note {
+        Note {
+            id,
+            app: app.into(),
+            summary: format!("s{id}"),
+            body: "Hello <b>there</b>".into(),
+            icon: None,
+            image: None,
+            actions: vec![],
+            urgency: Default::default(),
+            category: None,
+            desktop_entry: None,
+            timeout: -1,
+            resident: false,
+            transient: false,
+            progress: None,
+            at: updated,
+            updated,
+            state: State::Unread,
+            live: true,
+        }
+    }
+
+    #[test]
+    fn grouped_newest_first() {
+        let notes = vec![
+            note(1, "mail", 10),
+            note(2, "chat", 30),
+            note(3, "mail", 40),
+            note(4, "chat", 20),
+        ];
+        let g = groups(&notes);
+        let ids: Vec<(String, Vec<u32>)> = g
+            .into_iter()
+            .map(|(a, l)| (a, l.into_iter().map(|n| n.id).collect()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![("mail".into(), vec![3, 1]), ("chat".into(), vec![2, 4])]
+        );
+    }
+
+    #[test]
+    fn search_words() {
+        let n = note(1, "Mail", 1);
+        assert!(matches(&n, "mail there"));
+        assert!(matches(&n, "THERE"));
+        assert!(!matches(&n, "mail nowhere"));
+        // Markup is not text.
+        assert!(!matches(&n, "<b>"));
+    }
+}
