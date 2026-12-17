@@ -1,0 +1,26 @@
+[package]
+name = "telegraph"
+description = "Telegraph: the notification daemon, CLI and waybar module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "telegraph"
+path = "src/main.rs"
+
+[dependencies]
+telegraph-core = { path = "../telegraph-core" }
+bar-anchor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+# org.freedesktop.Notifications on the session bus.
+zbus = { version = "6", default-features = false, features = ["default-rt", "service"] }
+# The Stream trait, to read zbus's signal streams one at a time.
+futures-core = "0.3"
