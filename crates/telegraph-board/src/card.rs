@@ -91,7 +91,7 @@ pub fn body(n: &Note, lines: i32) -> Option<gtk::Label> {
     if n.body.trim().is_empty() {
         return None;
     }
-    let l = wrapped("", &["body"], Some(lines));
+    let l = narrow(wrapped("", &["body"], Some(lines)));
     l.set_markup(&n.body);
     Some(l)
 }
@@ -103,7 +103,17 @@ pub fn summary(n: &Note, lines: i32) -> gtk::Label {
     } else {
         &n.summary
     };
-    wrapped(text, &["summary"], Some(lines))
+    narrow(wrapped(text, &["summary"], Some(lines)))
+}
+
+/// Keeps a label from asking for its whole text on one line. GTK gives a
+/// label that wraps a natural width of its unwrapped text, and the popup
+/// window takes its natural width, so without this a popup grows as wide
+/// as its longest line and nothing in it ever wraps. With it, the card is
+/// as wide as its width request and the label wraps to fit.
+pub fn narrow(l: gtk::Label) -> gtk::Label {
+    l.set_max_width_chars(1);
+    l
 }
 
 /// A row of buttons for the actions with labels; `None` when it has none

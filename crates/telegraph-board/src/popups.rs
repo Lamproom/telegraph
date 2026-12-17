@@ -180,7 +180,7 @@ impl Popups {
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let app = label(&n.app_name().to_uppercase(), &["app"]);
+        let app = card::narrow(label(&n.app_name().to_uppercase(), &["app"]));
         app.set_hexpand(true);
         app.set_ellipsize(gtk::pango::EllipsizeMode::End);
         head.append(&app);
