@@ -295,7 +295,7 @@ def center(spot):
 # to draw the panel in its own tour, so keep the panel's code above it and
 # the story below it.
 
-from svgkit import Svg, visible_points  # noqa: E402
+from svgkit import CUT, Svg  # noqa: E402
 
 T = 14.0  # loop seconds
 ADA_IN = 0.8  # Ada's message pops up
@@ -337,6 +337,7 @@ top = kit.View(W - 1200, 0, 1200)
 bottom = kit.View(W - 1200, H - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
 hero.view(top)
 hero.view(bottom, DOWN)
+hero.view(top, T - 0.7)  # back where the loop starts
 svg: Svg = hero.svg
 
 # The popups: Ada's alone, then the build above it; both leave the screen
@@ -348,19 +349,23 @@ PY = 10  # margin_top
 gone = OPEN_AT
 
 
-def show(d: kit.Drawn, start: float, end: float, slide: bool):
+def show(d: kit.Drawn, start: float, end: float, slide: bool, leave: float):
+    """A stack of popups from `start` to `end`: the first slides and fades in;
+    one that takes over from another cuts in as that one cuts out, since two
+    half-faded stacks would print their cards over each other."""
     move = svg.keyframes("transform", [
         (0.0, "translateX(40px)"), (start, "translateX(40px)" if slide else "translateX(0px)"),
         (start + 0.25, "translateX(0px)"), (end, "translateX(0px)"), (end + 0.3, "translateX(0px)"),
     ])
-    vis = svg.keyframes("opacity", visible_points([(start, end)], fade=0.15, loop=T))
+    vis = svg.keyframes("opacity", [
+        (0.0, "0"), (start, "0"), (start + (0.15 if slide else CUT), "1"), (end, "1"), (end + leave, "0")])
     on = 1 if start <= STILL < end else 0
     svg.add(f'<g class="a" style="animation-name:{move},{vis}" opacity="{on}">'
             f'<g transform="translate({PX:.1f},{PY:.1f})">{d.svg}</g></g>')
 
 
-show(ada_only, ADA_IN, BUILD_IN, True)
-show(both, BUILD_IN, gone, False)
+show(ada_only, ADA_IN, BUILD_IN, True, CUT)
+show(both, BUILD_IN, gone, False, 0.15)
 
 # The drawer: open with the build, then after its x, then History.
 opened, cleared, past = panel(OPEN), panel(CLEARED), panel(PAST)
