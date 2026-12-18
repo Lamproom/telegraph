@@ -4,11 +4,13 @@
 //! you or wait for an answer) and History (the last 30 days from the
 //! store, read here off the GTK thread). A search and a chip per app
 //! narrow any of them. The keys are bar-anchor's convention plus j and k to
-//! move, Enter to open, x to dismiss, d for do not disturb and c twice to
-//! clear everything.
+//! move, Enter to start a T3 Code thread about one, o for the app's own
+//! default action, x to dismiss, d for do not disturb and c twice to clear
+//! everything.
 
 use crate::card::{self, BELL, BELL_OFF, CLOSE, Errors, describe, set_class};
 use crate::popups::Popups;
+use crate::thread;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
@@ -807,7 +809,7 @@ impl Board {
             click.connect_released(move |_, _, _, _| {
                 if let Some(b) = w.upgrade() {
                     b.selected.set(Some(id));
-                    b.open_selected();
+                    b.act_on_selected();
                 }
             });
             root.add_controller(click);
@@ -858,8 +860,23 @@ impl Board {
         }
     }
 
-    /// Its default action, and the drawer closes for the app it brings up.
+    /// Enter: a T3 Code thread about it, left as a draft. This needs only its
+    /// text, so it works on history too, and it ends nothing: the app still
+    /// waits for its answer. Without T3 Code, its default action.
     fn open_selected(self: &Rc<Self>) {
+        if !thread::available() {
+            self.act_on_selected();
+            return;
+        }
+        let Some(n) = self.selected_note() else {
+            return;
+        };
+        thread::start(&n, self.drawer.window(), &self.errors);
+        self.hide();
+    }
+
+    /// Its default action, and the drawer closes for the app it brings up.
+    fn act_on_selected(self: &Rc<Self>) {
         let Some(n) = self.selected_note() else {
             return;
         };
@@ -959,6 +976,7 @@ impl Board {
             _ if press.in_entry => return glib::Propagation::Proceed,
             gdk::Key::j => self.step(1),
             gdk::Key::k => self.step(-1),
+            gdk::Key::o if press.fresh => self.act_on_selected(),
             gdk::Key::x | gdk::Key::Delete => self.dismiss_selected(),
             gdk::Key::d => self.send(Request::Dnd { on: None }),
             gdk::Key::c => {

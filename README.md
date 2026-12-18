@@ -75,12 +75,18 @@ and Clear all. Each notification shows its icon or picture, its summary,
 body (bold, italic and links, nothing else), a progress bar if it sent one
 and its action buttons.
 
-<kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> opens the
-selected notification (its default action), <kbd>x</kbd> or
+<kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> starts a
+[T3 Code](https://t3.codes) thread about the selected notification,
+<kbd>o</kbd> opens it in its app (its default action), <kbd>x</kbd> or
 <kbd>Delete</kbd> dismisses it, <kbd>d</kbd> toggles do not disturb,
 <kbd>c</kbd> twice clears everything, <kbd>/</kbd> searches,
 <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>3</kbd> switch tabs and <kbd>Esc</kbd>
 backs out of a search, then closes the drawer.
+
+The thread is a draft with no project and the message in a code block, so
+you can add your question; nothing runs until you send it. It works from
+History too, and the notification stays unread until you deal with it.
+Without T3 Code installed, <kbd>Enter</kbd> does what <kbd>o</kbd> does.
 
 A popup answers the mouse the way swaync's did: a click runs its default
 action or dismisses it, the x and a middle click dismiss it, and its clock

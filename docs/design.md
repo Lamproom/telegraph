@@ -162,6 +162,24 @@ lose every other tag; entities are normalized so the GTK label never fails
 to parse. Icons and image paths are only read, never run. Summaries and
 bodies never reach the bar or a tooltip.
 
+## Enter in the drawer
+
+Enter (also from the search) opens
+`t3code://new?prompt=<text>` for the selected notification, or the first one:
+a T3 Code draft with no project. The text is the summary and the body without
+markup, in a code block whose fence is longer than any run of backticks in
+it, cut to the 8,000 UTF-16 units T3 Code takes from a link. Nothing runs
+until you send the draft, so a notification cannot start an agent. It needs
+only the text, so it works on History and on notifications from before a
+restart, and it ends nothing: the notification stays as it was.
+
+The board opens the link with `gio open` in a systemd scope of its own, so a
+T3 Code it starts outlives a `telegraph restart`. The scope has a fixed
+description, since the default one would put the message in the journal.
+
+When nothing handles `t3code` links, Enter takes the default action. `o` and
+a click on the notification always do.
+
 ## Config
 
 `~/.config/telegraph/config.toml`; `packaging/examples/config.toml` lists

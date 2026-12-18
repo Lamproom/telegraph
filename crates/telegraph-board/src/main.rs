@@ -19,6 +19,8 @@ mod drawer;
 mod linux;
 #[cfg(target_os = "linux")]
 mod popups;
+#[cfg(target_os = "linux")]
+mod thread;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {
