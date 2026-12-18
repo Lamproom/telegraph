@@ -25,17 +25,15 @@ platforms = ["linux"]
 planned = []
 # Its stow package in dot-files: the user unit and the D-Bus activation file.
 stow = "telegraph"
-# Install from a clean Arch machine, run in order.
-install = [
-  "sudo pacman -S --needed gtk4 gtk4-layer-shell",
-  "git clone https://github.com/Lamproom/telegraph.git ~/Sites/telegraph",
-  "cd ~/Sites/telegraph && cargo build --release",
-  "install -Dm755 target/release/telegraph target/release/telegraph-board -t ~/.local/bin/",
+# Its package in Lamproom/pkgbuilds.
+package = "lamproom-telegraph-bin"
+# Run once after the package is installed and its stow package is linked.
+setup = [
   "systemctl --user mask swaync.service",
-  "systemctl --user daemon-reload && systemctl --user reload dbus-broker.service",
+  "systemctl --user reload dbus-broker.service",
   "systemctl --user enable --now telegraph.service",
 ]
-# Run after installing (and stowing) to check the setup.
+# Run after that, to check it.
 check = [
   "telegraph status",
   "notify-send Telegraph 'It works'",

@@ -111,9 +111,17 @@ miss while I was out. SPAN is `45s`, `30m`, `2h`, `1d` or `2w`.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-telegraph-bin
+```
+
+Then hand it your notifications, [below](#coming-from-swaync): with the package, skip the two
+`sed` commands, since the unit and the D-Bus file are already in place.
+
 Telegraph is at 0.2. It runs on Linux with Wayland; the drawer and popups
-need a compositor with layer shell (Hyprland, sway, niri). It is not on the
-AUR yet: grab a tarball from the
+need a compositor with layer shell (Hyprland, sway, niri). Elsewhere, grab a tarball from the
 [releases](https://github.com/Lamproom/telegraph/releases) (each one also
 carries the man page, shell completions, the systemd unit, the D-Bus service
 file and example configs) or build from source:

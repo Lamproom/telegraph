@@ -96,3 +96,17 @@ Commits are conventional, scoped by area: `core`, `desk`, `store`, `dbus`,
 
 Linux only (`platforms` in `docs/assets/suite.toml`). A notification daemon
 is a freedesktop thing; there is no port planned.
+
+## The installed copy
+
+This desk runs the released package, `lamproom-telegraph-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
+
+```sh
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-telegraph-bin
+```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.
