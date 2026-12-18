@@ -111,7 +111,7 @@ miss while I was out. SPAN is `45s`, `30m`, `2h`, `1d` or `2w`.
 
 ## Install
 
-Telegraph is at 0.1. It runs on Linux with Wayland; the drawer and popups
+Telegraph is at 0.2. It runs on Linux with Wayland; the drawer and popups
 need a compositor with layer shell (Hyprland, sway, niri). It is not on the
 AUR yet: grab a tarball from the
 [releases](https://github.com/Lamproom/telegraph/releases) (each one also
