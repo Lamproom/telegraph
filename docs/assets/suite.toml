@@ -35,6 +35,5 @@ setup = [
 ]
 # Run after that, to check it.
 check = [
-  "telegraph status",
-  "notify-send Telegraph 'It works'",
+  "telegraph doctor",
 ]
