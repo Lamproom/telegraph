@@ -20,6 +20,7 @@ _telegraph() {
         toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
         dnd) COMPREPLY=($(compgen -W "on off toggle" -- "$cur")) ;;
         ls | list) COMPREPLY=($(compgen -W "--app --since --unread --limit --json" -- "$cur")) ;;
+        clear) COMPREPLY=($(compgen -W "--all" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
         daemon) COMPREPLY=($(compgen -W "--replace" -- "$cur")) ;;
     esac
