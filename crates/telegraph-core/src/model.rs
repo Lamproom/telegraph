@@ -186,6 +186,11 @@ impl Note {
         }
     }
 
+    /// Needs you or waits on an answer (red or amber).
+    pub fn is_waiting(&self) -> bool {
+        self.level() >= Level::Amber
+    }
+
     /// It waits on you: it asked to stay until you answer (never expire, or
     /// resident) and has something to answer with.
     pub fn waits(&self) -> bool {
@@ -298,9 +303,12 @@ pub struct Shown {
 pub struct Snapshot {
     pub dnd: bool,
     pub level: Level,
-    /// Open notifications, and of those the critical ones.
+    /// Open notifications, and of those the critical ones and the ones that
+    /// wait on you (critical + waiting).
     pub unread: u32,
     pub needs_you: u32,
+    #[serde(default)]
+    pub waiting: u32,
     /// Popups, top first.
     pub popups: Vec<Shown>,
     /// Open notifications, newest first; the most recent
@@ -343,33 +351,39 @@ mod tests {
     fn levels() {
         let n = note();
         assert_eq!(n.level(), Level::Frost);
+        assert!(!n.is_waiting());
         let low = Note {
             urgency: Urgency::Low,
             ..note()
         };
         assert_eq!(low.level(), Level::Frost);
+        assert!(!low.is_waiting());
         let crit = Note {
             urgency: Urgency::Critical,
             ..note()
         };
         assert_eq!(crit.level(), Level::Red);
+        assert!(crit.is_waiting());
         let asks = Note {
             timeout: 0,
             actions: actions(&["allow".into(), "Allow".into()]),
             ..note()
         };
         assert_eq!(asks.level(), Level::Amber);
+        assert!(asks.is_waiting());
         // Nothing to answer with, or nobody listening: routine.
         let sticky = Note {
             timeout: 0,
             ..note()
         };
         assert_eq!(sticky.level(), Level::Frost);
+        assert!(!sticky.is_waiting());
         let gone = Note {
             live: false,
             ..asks.clone()
         };
         assert_eq!(gone.level(), Level::Frost);
+        assert!(!gone.is_waiting());
         assert!(Level::Red > Level::Amber && Level::Amber > Level::Frost);
     }
 

@@ -45,6 +45,10 @@ pub enum Request {
     Dismiss {
         id: u32,
     },
+    /// You closed several notifications at once (a group or filtered clear).
+    DismissMany {
+        ids: Vec<u32>,
+    },
     /// You took one of its actions (`default` is a click on it).
     Invoke {
         id: u32,
@@ -57,6 +61,10 @@ pub enum Request {
     },
     /// Dismisses every open notification.
     ClearAll,
+    /// Dismisses open routine notifications, leaving critical and waiting ones.
+    ClearRoutine,
+    /// Dismisses open critical and waiting notifications, leaving routine ones.
+    ClearWaiting,
     /// Turns do not disturb on or off; `null` flips it.
     Dnd {
         #[serde(default)]
@@ -232,6 +240,18 @@ mod tests {
         assert_eq!(r, Request::Dnd { on: None });
         let s = serde_json::to_string(&Request::ClearAll).unwrap();
         assert_eq!(s, r#"{"cmd":"clear_all"}"#);
+        let s = serde_json::to_string(&Request::ClearRoutine).unwrap();
+        assert_eq!(s, r#"{"cmd":"clear_routine"}"#);
+        let r: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(r, Request::ClearRoutine);
+        let s = serde_json::to_string(&Request::ClearWaiting).unwrap();
+        assert_eq!(s, r#"{"cmd":"clear_waiting"}"#);
+        let r: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(r, Request::ClearWaiting);
+        let s = serde_json::to_string(&Request::DismissMany { ids: vec![2, 5] }).unwrap();
+        assert_eq!(s, r#"{"cmd":"dismiss_many","ids":[2,5]}"#);
+        let r: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(r, Request::DismissMany { ids: vec![2, 5] });
     }
 
     #[test]

@@ -306,14 +306,49 @@ impl Desk {
         fx
     }
 
-    /// Dismisses everything open.
-    pub fn clear_all(&mut self, now: u64) -> Vec<Effect> {
+    fn dismiss_where(&mut self, now: u64, pred: impl Fn(&Note) -> bool) -> Vec<Effect> {
         let mut fx = vec![];
-        let ids: Vec<u32> = self.open.keys().copied().collect();
+        let ids: Vec<u32> = self
+            .open
+            .iter()
+            .filter(|(_, n)| pred(n))
+            .map(|(id, _)| *id)
+            .collect();
         for id in &ids {
             self.finish(*id, State::Dismissed, Reason::Dismissed, now, &mut fx);
         }
         if !ids.is_empty() {
+            fx.push(Effect::Changed);
+        }
+        fx
+    }
+
+    /// Dismisses everything open.
+    pub fn clear_all(&mut self, now: u64) -> Vec<Effect> {
+        self.dismiss_where(now, |_| true)
+    }
+
+    /// Dismisses open routine notifications, leaving critical and waiting ones.
+    pub fn clear_routine(&mut self, now: u64) -> Vec<Effect> {
+        self.dismiss_where(now, |n| !n.is_waiting())
+    }
+
+    /// Dismisses open critical and waiting notifications, leaving routine ones.
+    pub fn clear_waiting(&mut self, now: u64) -> Vec<Effect> {
+        self.dismiss_where(now, Note::is_waiting)
+    }
+
+    /// Dismisses each open notification in `ids`, emitting one `Changed`.
+    pub fn dismiss_many(&mut self, ids: &[u32], now: u64) -> Vec<Effect> {
+        let mut fx = vec![];
+        let mut any = false;
+        for &id in ids {
+            if self.open.contains_key(&id) {
+                self.finish(id, State::Dismissed, Reason::Dismissed, now, &mut fx);
+                any = true;
+            }
+        }
+        if any {
             fx.push(Effect::Changed);
         }
         fx
@@ -461,12 +496,19 @@ impl Desk {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut notes: Vec<&Note> = self.unread().collect();
-        notes.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+        notes.sort_by(|a, b| {
+            b.is_waiting()
+                .cmp(&a.is_waiting())
+                .then(b.level().cmp(&a.level()))
+                .then(b.updated.cmp(&a.updated))
+                .then(b.id.cmp(&a.id))
+        });
         Snapshot {
             dnd: self.dnd,
             level: self.level(),
             unread: notes.len() as u32,
             needs_you: notes.iter().filter(|n| n.level() == Level::Red).count() as u32,
+            waiting: notes.iter().filter(|n| n.is_waiting()).count() as u32,
             popups: self
                 .popups
                 .iter()
@@ -803,6 +845,101 @@ mod tests {
     }
 
     #[test]
+    fn clear_routine_keeps_waiting_and_critical() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let (routine, _) = d.notify(inc("routine"), T0);
+        let (trans, _) = d.notify(with(inc("vol"), |i| i.hints.transient = true), T0 + 1);
+        let (wait, _) = d.notify(
+            with(inc("wait"), |i| {
+                i.timeout = 0;
+                i.actions = vec!["reply".into(), "Reply".into()];
+            }),
+            T0 + 2,
+        );
+        let (crit, _) = d.notify(with(inc("crit"), |i| i.hints.urgency = Some(2)), T0 + 3);
+        let fx = d.clear_routine(T0 + 10);
+        let mut got: Vec<u32> = closed(&fx).into_iter().map(|(id, _)| id).collect();
+        got.sort();
+        assert_eq!(got, vec![routine, trans]);
+        let s = d.snapshot();
+        assert_eq!(s.unread, 2);
+        assert_eq!(s.waiting, 2);
+        assert_eq!(s.needs_you, 1);
+        assert_eq!(s.level, Level::Red);
+        assert_eq!(on_screen(&d), vec![crit, wait]);
+        assert!(d.clear_routine(T0 + 11).is_empty());
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn clear_waiting_keeps_routine() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let (routine, _) = d.notify(inc("routine"), T0);
+        let (wait, _) = d.notify(
+            with(inc("wait"), |i| {
+                i.timeout = 0;
+                i.actions = vec!["reply".into(), "Reply".into()];
+            }),
+            T0 + 1,
+        );
+        let (crit, _) = d.notify(with(inc("crit"), |i| i.hints.urgency = Some(2)), T0 + 2);
+        let fx = d.clear_waiting(T0 + 10);
+        let mut got: Vec<u32> = closed(&fx).into_iter().map(|(id, _)| id).collect();
+        got.sort();
+        assert_eq!(got, vec![wait, crit]);
+        let s = d.snapshot();
+        assert_eq!(s.unread, 1);
+        assert_eq!(s.waiting, 0);
+        assert_eq!(s.needs_you, 0);
+        assert_eq!(s.level, Level::Frost);
+        assert_eq!(on_screen(&d), vec![routine]);
+        assert!(d.clear_waiting(T0 + 11).is_empty());
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn dismiss_many_deduplicates_and_emits_one_change() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let (a, _) = d.notify(inc("a"), T0);
+        let (b, _) = d.notify(inc("b"), T0 + 1);
+        let (c, _) = d.notify(inc("c"), T0 + 2);
+        d.close(b, T0 + 3);
+        let fx = d.dismiss_many(&[a, a, b, 999], T0 + 4);
+        assert_eq!(closed(&fx), vec![(a, Reason::Dismissed)]);
+        assert_eq!(
+            fx.iter().filter(|e| **e == Effect::Changed).count(),
+            1,
+            "one Changed event per dismiss_many"
+        );
+        assert_eq!(d.snapshot().unread, 1);
+        assert!(d.note(c).is_some());
+        assert!(d.dismiss_many(&[a, b, 999], T0 + 5).is_empty());
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn snapshot_pins_alerts_before_routine_and_counts_waiting() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let (wait, _) = d.notify(
+            with(inc("wait"), |i| {
+                i.timeout = 0;
+                i.actions = vec!["reply".into(), "Reply".into()];
+            }),
+            T0,
+        );
+        let (crit, _) = d.notify(with(inc("crit"), |i| i.hints.urgency = Some(2)), T0 + 1);
+        let (newer, _) = d.notify(inc("newer"), T0 + 100);
+        let s = d.snapshot();
+        assert_eq!(s.unread, 3);
+        assert_eq!(s.waiting, 2);
+        assert_eq!(s.needs_you, 1);
+        assert_eq!(
+            s.notes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![crit, wait, newer]
+        );
+    }
+
+    #[test]
     fn markup_is_cleaned_on_the_way_in() {
         let mut d = Desk::new(Timing::default(), 1, vec![], false);
         let (id, _) = d.notify(with(inc("m"), |i| i.body = "a & <b>b".into()), T0);
@@ -889,13 +1026,29 @@ mod tests {
                     8 => {
                         d.set_dnd(next(2) == 0, now);
                     }
-                    _ => {
-                        if next(20) == 0 {
+                    _ => match next(20) {
+                        0 => {
                             d.clear_all(now);
-                        } else {
+                        }
+                        1 => {
+                            d.clear_routine(now);
+                        }
+                        2 => {
+                            d.clear_waiting(now);
+                        }
+                        3 => {
+                            let mut subset = vec![];
+                            for _ in 0..3 {
+                                if let Some(id) = pick(&ids, next(100)) {
+                                    subset.push(id);
+                                }
+                            }
+                            d.dismiss_many(&subset, now);
+                        }
+                        _ => {
                             d.tick(now);
                         }
-                    }
+                    },
                 }
                 d.check().unwrap_or_else(|e| panic!("round {round}: {e}"));
             }
