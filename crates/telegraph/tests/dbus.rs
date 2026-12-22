@@ -613,6 +613,80 @@ fn dismiss_and_clear_leave_no_popups() {
 }
 
 #[test]
+fn clear_keeps_waiting_until_all() {
+    let rig = Rig::new("clear-waiting");
+    let routine = rig.simple("routine");
+    let crit = rig.notify(
+        "pager",
+        0,
+        "Disk full",
+        "",
+        &[],
+        hints(&[("urgency", Value::U8(2))]),
+        -1,
+    );
+    let wait = rig.notify(
+        "chat",
+        0,
+        "Ada",
+        "ready?",
+        &["reply", "Reply"],
+        HashMap::new(),
+        0,
+    );
+    rig.cli(&["clear"]);
+    assert_eq!(
+        rig.signal(),
+        (
+            "NotificationClosed".into(),
+            vec![routine.to_string(), "2".into()]
+        )
+    );
+    let snap = rig.snapshot();
+    assert_eq!(snap.unread, 2);
+    assert_eq!(snap.waiting, 2);
+    assert_eq!(snap.level, telegraph_core::model::Level::Red);
+    let mut open_ids: Vec<u32> = snap.notes.iter().map(|n| n.id).collect();
+    open_ids.sort();
+    assert_eq!(open_ids, vec![crit, wait]);
+
+    // Clearing waiting keeps a new routine notification open.
+    let routine2 = rig.simple("routine-2");
+    let r = rig.request(serde_json::json!({"cmd": "clear_waiting"}));
+    assert!(r.ok, "{:?}", r.error);
+    let mut closed: Vec<String> = (0..2).map(|_| rig.signal().1[0].clone()).collect();
+    closed.sort();
+    let mut want = vec![crit.to_string(), wait.to_string()];
+    want.sort();
+    assert_eq!(closed, want);
+    let snap = rig.snapshot();
+    assert_eq!(snap.unread, 1);
+    assert_eq!(snap.waiting, 0);
+    assert_eq!(snap.notes[0].id, routine2);
+
+    // clear --all removes both waiting/critical and routine.
+    let crit2 = rig.notify(
+        "pager",
+        0,
+        "CPU hot",
+        "",
+        &[],
+        hints(&[("urgency", Value::U8(2))]),
+        -1,
+    );
+    rig.cli(&["clear", "--all"]);
+    let mut closed: Vec<String> = (0..2).map(|_| rig.signal().1[0].clone()).collect();
+    closed.sort();
+    let mut want = vec![routine2.to_string(), crit2.to_string()];
+    want.sort();
+    assert_eq!(closed, want);
+    let snap = rig.snapshot();
+    assert_eq!(snap.unread, 0);
+    assert_eq!(snap.waiting, 0);
+    assert!(snap.popups.is_empty());
+}
+
+#[test]
 fn bar_lines_follow_the_most_urgent() {
     let rig = Rig::new("bar");
     let mut s = UnixStream::connect(rig.socket()).unwrap();

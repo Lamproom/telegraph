@@ -21,6 +21,16 @@ button.chip:hover { background: @ba_tile_hover; color: @ba_fg; }
 button.chip.active { background: alpha(@ba_accent, 0.16); border-color: alpha(@ba_accent, 0.45); color: @ba_fg; }
 .count { font-size: 11px; }
 .actions button.active { border-color: @ba_caution; color: @ba_caution; }
+.actions button.clear-routine {
+  border-color: alpha(@ba_frost, 0.45);
+  background: alpha(@ba_frost, 0.12);
+}
+.actions button.clear-routine:hover { border-color: @ba_frost; }
+.actions button.clear-waiting {
+  border-color: alpha(@ba_caution, 0.55);
+  color: @ba_caution;
+}
+.actions button.clear-waiting:hover { border-color: @ba_caution; }
 
 .group { margin-top: 6px; }
 .group:first-child { margin-top: 0; }

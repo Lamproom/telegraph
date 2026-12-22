@@ -56,6 +56,7 @@ snap = {
     "level": "red",
     "unread": len(unread),
     "needs_you": 1,
+    "waiting": 2,
     "popups": [{"note": n, "until": None, "held": False} for n in unread[:3]],
     "notes": notes,
 }

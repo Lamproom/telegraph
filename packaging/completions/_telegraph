@@ -15,7 +15,7 @@ _telegraph() {
         'hide:close the drawer'
         'dnd:do not disturb (on, off or toggle)'
         'ls:the history, newest first'
-        'clear:dismiss every unread notification'
+        'clear:dismiss routine unread notifications (--all includes waiting/critical)'
         'status:unread counts and do not disturb'
         'bar:the waybar module (JSON lines)'
         'daemon:run the daemon in the foreground'
@@ -38,6 +38,7 @@ _telegraph() {
                 '--limit[at most this many]:count:' \
                 '--json[print JSON]'
             ;;
+        clear) _arguments '--all[also dismiss waiting and critical notifications]' ;;
         status) _arguments '--json[print JSON]' ;;
         daemon) _arguments '--replace[take the name from the running notification daemon]' ;;
     esac

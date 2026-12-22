@@ -56,7 +56,7 @@ A notification is **open** from its `Notify` until one of these ends it:
 
 | Ends it | State in history | `NotificationClosed` reason |
 | --- | --- | --- |
-| You dismiss it (x, middle click, `x` key, Clear all) | `dismissed` | 2 |
+| You dismiss it (x, middle click, `x` key, Clear routine, Clear waiting, `telegraph clear`) | `dismissed` | 2 |
 | You take an action, and it is not resident | `acted` | 2, after `ActionInvoked` |
 | Its app calls `CloseNotification` | `closed` | 3 |
 | A transient one's popup leaves the screen | never stored | 1 |
@@ -88,11 +88,24 @@ notification, and these rules hold:
    arrived meanwhile is in the drawer.
 
 A test in `desk.rs` runs 200 random sequences of 120 calls (notify,
-replace, close, dismiss, invoke, hover, the clock, do not disturb, clear
-all), each round with its own cap and timing, and checks after every call
-that every popup belongs to an open notification. At the end of a round the
-pointer leaves, a day passes, and only popups that wait for an answer may
-still be up.
+replace, close, dismiss, dismiss many, invoke, hover, the clock, do not
+disturb, clear routine, clear waiting, clear all), each round with its own
+cap and timing, and checks after every call that every popup belongs to an
+open notification. At the end of a round the pointer leaves, a day passes,
+and only popups that wait for an answer may still be up.
+
+In the drawer, **Unread** pins waiting and critical notifications (`red`
+before `amber`) above routine (`frost`) ones, keeping waiting and routine
+items from the same app in separate groups so a group's `Dismiss N` chip
+only dismisses routine items. Clearing is two-tier: whenever routine
+notifications exist in the current scope, Clear (and `c` twice) dismisses
+only routine ones and leaves waiting and critical alerts untouched. Once
+only waiting or critical notifications remain (or on the **Waiting** tab),
+Clear switches to **Clear waiting** and requires confirmation (two clicks
+or `c` twice). On **History**, Clear is hidden. When an app chip or search
+query is active, Clear scopes to the matching visible notifications.
+`telegraph clear` dismisses routine notifications by default; pass `--all`
+to dismiss waiting and critical ones as well.
 
 On restart the daemon loads the unread notifications from the history and
 keeps numbering after the highest stored id. They come back with
@@ -124,14 +137,17 @@ Newline-delimited JSON, one request a line, one reply a line:
 `{"ok":false,"error":"..."}`. Commands: `ping`, `snapshot`, `subscribe`
 (`kind` `board` or `bar`), `toggle` and `show` (with the bar anchor and the
 caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action}`,
-`hover {id, on}`, `clear_all`, `dnd {on}` (null flips), `quit`.
+`hover {id, on}`, `dismiss_many {ids}`, `clear_routine`, `clear_waiting`,
+`clear_all`, `dnd {on}` (null flips), `quit`.
 
 A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
 `{"event":"snapshot","snapshot":{...}}` on every change, `show`, `toggle`,
 `hide` and `quit`. A snapshot has `dnd`, `level`, `unread`, `needs_you`
-(critical count), `popups` (top first) and the newest 200 open
-notifications. The drawer reads anything older and the History tab from the
-database itself, read-only, off the main thread.
+(critical count), `waiting` (critical and waiting count), `popups` (top
+first) and the newest 200 open notifications sorted with waiting and
+critical ones first (`red` before `amber`, then newest). The drawer reads
+anything older and the History tab from the database itself, read-only, off
+the main thread.
 
 A `ping` reply carries `stale: true` when the daemon's binary was replaced
 by an upgrade; the CLI then restarts it.

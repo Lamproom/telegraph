@@ -1,12 +1,14 @@
 //! The drawer: what came in, grouped by app, from the bar's lamp.
 //!
-//! Three views: Unread (everything still open), Waiting (the ones that need
-//! you or wait for an answer) and History (the last 30 days from the
-//! store, read here off the GTK thread). A search and a chip per app
-//! narrow any of them. The keys are bar-anchor's convention plus j and k to
-//! move, Enter to start a T3 Code thread about one, o for the app's own
-//! default action, x to dismiss, d for do not disturb and c twice to clear
-//! everything.
+//! Three views: Unread (everything still open, waiting and critical alerts
+//! pinned on top), Waiting (the ones that need you or wait for an answer)
+//! and History (the last 30 days from the store, read here off the GTK
+//! thread). A search and a chip per app narrow any of them. Clear sweeps
+//! routine notifications first and asks for confirmation before clearing
+//! waiting or critical ones. The keys are bar-anchor's convention plus j
+//! and k to move, Enter to start a T3 Code thread about one, o for the
+//! app's own default action, x to dismiss, d for do not disturb and c
+//! twice to clear.
 
 use crate::card::{self, BELL, BELL_OFF, CLOSE, Errors, describe, set_class};
 use crate::popups::Popups;
@@ -78,7 +80,7 @@ impl View {
 
 /// It needs you or waits on an answer: red or amber.
 fn waiting(n: &Note) -> bool {
-    n.level() >= Level::Amber
+    n.is_waiting()
 }
 
 /// Every word of `query` is in its app, summary or body, any case.
@@ -89,12 +91,9 @@ fn matches(n: &Note, query: &str) -> bool {
         .all(|w| hay.contains(&w.to_lowercase()))
 }
 
-/// Notes grouped by app, the app with the newest first, newest first in
-/// each.
-fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
-    let mut out: Vec<(String, Vec<&Note>)> = vec![];
-    let mut sorted: Vec<&Note> = notes.iter().collect();
-    sorted.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+/// Groups pre-sorted notes by app, keeping first-seen app order.
+fn groups_ordered<'a>(sorted: Vec<&'a Note>) -> Vec<(String, Vec<&'a Note>)> {
+    let mut out: Vec<(String, Vec<&'a Note>)> = vec![];
     for n in sorted {
         let app = n.app_name().to_string();
         match out.iter_mut().find(|(a, _)| *a == app) {
@@ -103,6 +102,294 @@ fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
         }
     }
     out
+}
+
+/// Notes grouped by app, the app with the newest first, newest first in
+/// each.
+fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
+    let mut sorted: Vec<&Note> = notes.iter().collect();
+    sorted.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+    groups_ordered(sorted)
+}
+
+/// Groups notes by app for `view`.
+/// - `Unread`: waiting/critical groups pinned first (red before amber,
+///   newest first), followed by routine groups (newest first). Keeping
+///   waiting and routine in separate groups keeps an app's `Dismiss N`
+///   from catching its alerts.
+/// - `Waiting`: red before amber, newest first, grouped by app.
+/// - `History`: newest first, grouped by app.
+fn view_groups(view: View, notes: &[Note]) -> Vec<(String, Vec<&Note>, bool)> {
+    match view {
+        View::Unread => {
+            let mut wait: Vec<&Note> = notes.iter().filter(|n| waiting(n)).collect();
+            let mut routine: Vec<&Note> = notes.iter().filter(|n| !waiting(n)).collect();
+            wait.sort_by(|a, b| {
+                b.level()
+                    .cmp(&a.level())
+                    .then(b.updated.cmp(&a.updated))
+                    .then(b.id.cmp(&a.id))
+            });
+            routine.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+            groups_ordered(wait)
+                .into_iter()
+                .map(|(a, l)| (a, l, true))
+                .chain(
+                    groups_ordered(routine)
+                        .into_iter()
+                        .map(|(a, l)| (a, l, false)),
+                )
+                .collect()
+        }
+        View::Waiting => {
+            let mut wait: Vec<&Note> = notes.iter().collect();
+            wait.sort_by(|a, b| {
+                b.level()
+                    .cmp(&a.level())
+                    .then(b.updated.cmp(&a.updated))
+                    .then(b.id.cmp(&a.id))
+            });
+            groups_ordered(wait)
+                .into_iter()
+                .map(|(a, l)| (a, l, true))
+                .collect()
+        }
+        View::History => groups(notes)
+            .into_iter()
+            .map(|(a, l)| (a, l, false))
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClearPlan {
+    AllRoutine {
+        count: u32,
+        kept_waiting: u32,
+    },
+    AllWaiting {
+        count: u32,
+    },
+    FilteredRoutine {
+        ids: Vec<u32>,
+        kept_waiting: usize,
+        app: Option<String>,
+    },
+    FilteredWaiting {
+        ids: Vec<u32>,
+        app: Option<String>,
+    },
+}
+
+impl ClearPlan {
+    fn needs_confirm(&self) -> bool {
+        matches!(
+            self,
+            ClearPlan::AllWaiting { .. } | ClearPlan::FilteredWaiting { .. }
+        )
+    }
+
+    fn count(&self) -> usize {
+        match self {
+            ClearPlan::AllRoutine { count, .. } | ClearPlan::AllWaiting { count } => {
+                *count as usize
+            }
+            ClearPlan::FilteredRoutine { ids, .. } | ClearPlan::FilteredWaiting { ids, .. } => {
+                ids.len()
+            }
+        }
+    }
+
+    fn confirm_key(&self) -> String {
+        match self {
+            ClearPlan::AllRoutine { count, .. } => format!("all-routine:{count}"),
+            ClearPlan::AllWaiting { count } => format!("all-waiting:{count}"),
+            ClearPlan::FilteredRoutine { ids, .. } => {
+                let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+                format!("filtered-routine:{}", list.join(","))
+            }
+            ClearPlan::FilteredWaiting { ids, .. } => {
+                let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+                format!("filtered-waiting:{}", list.join(","))
+            }
+        }
+    }
+
+    fn request(&self) -> Request {
+        match self {
+            ClearPlan::AllRoutine { .. } => Request::ClearRoutine,
+            ClearPlan::AllWaiting { .. } => Request::ClearWaiting,
+            ClearPlan::FilteredRoutine { ids, .. } | ClearPlan::FilteredWaiting { ids, .. } => {
+                Request::DismissMany { ids: ids.clone() }
+            }
+        }
+    }
+
+    fn button_label(&self, armed: bool) -> String {
+        if armed && self.needs_confirm() {
+            return format!("Confirm clear ({})?", self.count());
+        }
+        match self {
+            ClearPlan::AllRoutine { count, .. } => format!("Clear routine ({count})"),
+            ClearPlan::FilteredRoutine {
+                ids, kept_waiting, ..
+            } => {
+                if *kept_waiting > 0 {
+                    format!("Clear routine ({})", ids.len())
+                } else {
+                    format!("Clear shown ({})", ids.len())
+                }
+            }
+            ClearPlan::AllWaiting { .. } | ClearPlan::FilteredWaiting { .. } => {
+                format!("Clear waiting ({})", self.count())
+            }
+        }
+    }
+
+    fn tooltip(&self, armed: bool, query: &str) -> String {
+        if armed && self.needs_confirm() {
+            return format!(
+                "Click again to dismiss {} waiting/critical notification{}",
+                self.count(),
+                if self.count() == 1 { "" } else { "s" }
+            );
+        }
+        let filter_note = |app: &Option<String>| match (app.as_deref(), !query.is_empty()) {
+            (Some(a), true) => format!(" from {a} matching search"),
+            (Some(a), false) => format!(" from {a}"),
+            (None, true) => " matching search".into(),
+            (None, false) => String::new(),
+        };
+        match self {
+            ClearPlan::AllRoutine {
+                count,
+                kept_waiting: 0,
+            } => format!(
+                "Dismiss {count} routine notification{} (c twice)",
+                if *count == 1 { "" } else { "s" }
+            ),
+            ClearPlan::AllRoutine {
+                count,
+                kept_waiting,
+            } => format!(
+                "Dismiss {count} routine notification{}; {kept_waiting} waiting/critical stay (c twice)",
+                if *count == 1 { "" } else { "s" }
+            ),
+            ClearPlan::AllWaiting { count } => format!(
+                "Dismiss {count} waiting/critical notification{} (click or c twice)",
+                if *count == 1 { "" } else { "s" }
+            ),
+            ClearPlan::FilteredRoutine {
+                ids,
+                kept_waiting: 0,
+                app,
+            } => format!(
+                "Dismiss {} shown notification{}{} (c twice)",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" },
+                filter_note(app)
+            ),
+            ClearPlan::FilteredRoutine {
+                ids,
+                kept_waiting,
+                app,
+            } => format!(
+                "Dismiss {} routine notification{}{}; {kept_waiting} waiting/critical stay (c twice)",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" },
+                filter_note(app)
+            ),
+            ClearPlan::FilteredWaiting { ids, app } => format!(
+                "Dismiss {} waiting/critical notification{}{} (click or c twice)",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" },
+                filter_note(app)
+            ),
+        }
+    }
+
+    fn key_prompt(&self) -> String {
+        match self {
+            ClearPlan::AllRoutine {
+                count,
+                kept_waiting,
+            } if *kept_waiting > 0 => {
+                format!("Press c again to clear {count} routine ({kept_waiting} waiting stay)")
+            }
+            ClearPlan::AllRoutine { count, .. } => {
+                format!("Press c again to clear {count} routine")
+            }
+            ClearPlan::FilteredRoutine {
+                ids, kept_waiting, ..
+            } if *kept_waiting > 0 => {
+                format!(
+                    "Press c again to clear {} routine ({kept_waiting} waiting stay)",
+                    ids.len()
+                )
+            }
+            ClearPlan::FilteredRoutine { ids, .. } => {
+                format!("Press c again to clear {} routine", ids.len())
+            }
+            ClearPlan::AllWaiting { count } => {
+                format!("Press c again to clear {count} waiting")
+            }
+            ClearPlan::FilteredWaiting { ids, .. } => {
+                format!("Press c again to clear {} waiting", ids.len())
+            }
+        }
+    }
+}
+
+fn clear_plan(
+    view: View,
+    snap: &Snapshot,
+    shown: &[Note],
+    app: Option<&str>,
+    query: &str,
+) -> Option<ClearPlan> {
+    if view == View::History {
+        return None;
+    }
+    if app.is_some() || !query.is_empty() {
+        let mut routine_ids = vec![];
+        let mut waiting_ids = vec![];
+        for n in shown.iter().filter(|n| n.state == State::Unread) {
+            if waiting(n) {
+                waiting_ids.push(n.id);
+            } else {
+                routine_ids.push(n.id);
+            }
+        }
+        let app_owned = app.map(str::to_string);
+        return match view {
+            View::Unread if !routine_ids.is_empty() => Some(ClearPlan::FilteredRoutine {
+                ids: routine_ids,
+                kept_waiting: waiting_ids.len(),
+                app: app_owned,
+            }),
+            View::Unread | View::Waiting if !waiting_ids.is_empty() => {
+                Some(ClearPlan::FilteredWaiting {
+                    ids: waiting_ids,
+                    app: app_owned,
+                })
+            }
+            _ => None,
+        };
+    }
+    let waiting_n = snap
+        .waiting
+        .max(snap.notes.iter().filter(|n| waiting(n)).count() as u32);
+    let routine_n = snap.unread.saturating_sub(waiting_n);
+    match view {
+        View::Unread if routine_n > 0 => Some(ClearPlan::AllRoutine {
+            count: routine_n,
+            kept_waiting: waiting_n,
+        }),
+        View::Unread | View::Waiting if waiting_n > 0 => {
+            Some(ClearPlan::AllWaiting { count: waiting_n })
+        }
+        _ => None,
+    }
 }
 
 struct Tile {
@@ -144,6 +431,7 @@ pub struct Board {
     history_key: RefCell<String>,
     history_wanted: RefCell<String>,
     again: RefCell<Again>,
+    clear_gen: Cell<u64>,
     /// Drawing a screenshot: the history comes from the snapshot.
     shooting: Cell<bool>,
 }
@@ -208,9 +496,12 @@ impl Board {
         let dnd = gtk::Button::with_label(&format!("{BELL_OFF}  Do not disturb"));
         dnd.set_focus_on_click(false);
         describe(&dnd, "Hold popups, apart from critical ones (d)");
-        let clear = gtk::Button::with_label("Clear all");
+        let clear = gtk::Button::with_label("Clear");
         clear.set_focus_on_click(false);
-        describe(&clear, "Dismiss every unread notification (c twice)");
+        describe(
+            &clear,
+            "Dismiss routine notifications first, then waiting alerts (c twice)",
+        );
         buttons.append(&dnd);
         buttons.append(&clear);
         line.append(&buttons);
@@ -294,6 +585,7 @@ impl Board {
             history_key: RefCell::new(String::new()),
             history_wanted: RefCell::new(String::new()),
             again: RefCell::new(Again::default()),
+            clear_gen: Cell::new(0),
             shooting: Cell::new(!layer),
         });
         b.connect();
@@ -310,6 +602,7 @@ impl Board {
         let w = Rc::downgrade(self);
         self.search.connect_search_changed(move |e| {
             if let Some(b) = w.upgrade() {
+                b.disarm_clear();
                 *b.query.borrow_mut() = e.text().trim().to_string();
                 b.render();
             }
@@ -337,7 +630,7 @@ impl Board {
         let w = Rc::downgrade(self);
         self.clear.connect_clicked(move |_| {
             if let Some(b) = w.upgrade() {
-                b.send(Request::ClearAll);
+                b.clear_clicked();
             }
         });
         let w = Rc::downgrade(self);
@@ -435,6 +728,56 @@ impl Board {
         }
     }
 
+    fn disarm_clear(&self) {
+        self.clear_gen.set(self.clear_gen.get().wrapping_add(1));
+        self.again.borrow_mut().reset();
+    }
+
+    fn current_clear_plan(&self) -> Option<ClearPlan> {
+        let snap = self.snap.borrow();
+        let s = snap.as_ref()?;
+        let shown = self.shown();
+        let app = self.app.borrow();
+        let query = self.query.borrow();
+        clear_plan(self.view.get(), s, &shown, app.as_deref(), &query)
+    }
+
+    fn clear_clicked(self: &Rc<Self>) {
+        let Some(plan) = self.current_clear_plan() else {
+            return;
+        };
+        if !plan.needs_confirm() {
+            self.disarm_clear();
+            self.notice.end_flash();
+            self.send(plan.request());
+            return;
+        }
+        let key = format!("btn:{}", plan.confirm_key());
+        if self.again.borrow_mut().press(&key, Instant::now()) {
+            self.disarm_clear();
+            self.notice.end_flash();
+            self.send(plan.request());
+        } else {
+            let g = self.clear_gen.get().wrapping_add(1);
+            self.clear_gen.set(g);
+            let w = Rc::downgrade(self);
+            glib::timeout_add_local_once(widgets::AGAIN, move || {
+                if let Some(b) = w.upgrade()
+                    && b.clear_gen.get() == g
+                {
+                    b.disarm_clear();
+                    b.render();
+                }
+            });
+            self.notice.flash(
+                &format!("Click again to clear {} waiting", plan.count()),
+                Tone::Info,
+                widgets::AGAIN,
+            );
+            self.render();
+        }
+    }
+
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
         let w = Rc::downgrade(self);
         let opening = self.drawer.open(anchor, move |_| {
@@ -445,6 +788,7 @@ impl Board {
         if opening == Opening::Fresh {
             // A fresh open starts at the top, on Unread unless it is empty
             // and something waits.
+            self.disarm_clear();
             self.selected.set(None);
             self.scroll.vadjustment().set_value(0.0);
             self.rendered.borrow_mut().clear();
@@ -453,10 +797,12 @@ impl Board {
     }
 
     fn hide(self: &Rc<Self>) {
+        self.disarm_clear();
         self.drawer.close(Close::Asked);
     }
 
     pub fn set_view(self: &Rc<Self>, v: View) {
+        self.disarm_clear();
         self.view.set(v);
         self.tabs.select(v);
         *self.app.borrow_mut() = None;
@@ -495,9 +841,9 @@ impl Board {
             .into_iter()
             .filter(|n| app.as_deref().is_none_or(|a| n.app_name() == a))
             .collect();
-        groups(&base)
+        view_groups(self.view.get(), &base)
             .into_iter()
-            .flat_map(|(_, list)| list.into_iter().cloned())
+            .flat_map(|(_, list, _)| list.into_iter().cloned())
             .collect()
     }
 
@@ -560,7 +906,9 @@ impl Board {
         }
         self.render_header(&s);
 
-        let waiting_n = s.notes.iter().filter(|n| waiting(n)).count() as u32;
+        let waiting_n = s
+            .waiting
+            .max(s.notes.iter().filter(|n| waiting(n)).count() as u32);
         self.tabs
             .set_badge(View::Unread, (s.unread > 0).then_some(s.unread), false);
         self.tabs.set_badge(
@@ -577,10 +925,50 @@ impl Board {
                 "Hold popups, apart from critical ones (d)"
             },
         );
-        self.clear.set_sensitive(s.unread > 0);
 
         self.render_chips();
         let shown = self.shown();
+        let view = self.view.get();
+        let app = self.app.borrow().clone();
+        let query = self.query.borrow().clone();
+        let plan = clear_plan(view, &s, &shown, app.as_deref(), &query);
+        self.clear.set_visible(view != View::History);
+        if view != View::History {
+            let armed_key = self
+                .again
+                .borrow()
+                .armed(Instant::now())
+                .map(str::to_string);
+            let armed = plan.as_ref().is_some_and(|p| {
+                p.needs_confirm()
+                    && armed_key.as_deref() == Some(format!("btn:{}", p.confirm_key()).as_str())
+            });
+            if armed_key.as_deref().is_some_and(|k| k.starts_with("btn:")) && !armed {
+                self.disarm_clear();
+            }
+            self.clear.set_sensitive(plan.is_some());
+            let label_text = plan
+                .as_ref()
+                .map(|p| p.button_label(armed))
+                .unwrap_or_else(|| {
+                    if view == View::Waiting {
+                        "Clear waiting".into()
+                    } else {
+                        "Clear".into()
+                    }
+                });
+            self.clear.set_label(&label_text);
+            let tip = plan
+                .as_ref()
+                .map(|p| p.tooltip(armed, &query))
+                .unwrap_or_else(|| "Nothing to clear".into());
+            describe(&self.clear, &tip);
+            let is_routine = plan.as_ref().is_some_and(|p| !p.needs_confirm());
+            let is_waiting = plan.as_ref().is_some_and(ClearPlan::needs_confirm);
+            set_class(&self.clear, "clear-routine", is_routine);
+            set_class(&self.clear, "clear-waiting", is_waiting && !armed);
+            set_class(&self.clear, "danger", armed);
+        }
         let mut sig = format!("{:?}|{:?}|", self.view.get(), self.app.borrow());
         for n in &shown {
             sig.push_str(&format!("{}:{}:{:?}:{},", n.id, n.updated, n.state, n.live));
@@ -675,6 +1063,7 @@ impl Board {
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
                 if let Some(d) = w.upgrade() {
+                    d.disarm_clear();
                     *d.app.borrow_mut() = app.clone();
                     d.selected.set(None);
                     d.render();
@@ -704,7 +1093,7 @@ impl Board {
         }
         let history = self.view.get() == View::History;
         let now = telegraph_core::now_ms();
-        for (app, notes) in groups(shown) {
+        for (app, notes, is_waiting_group) in view_groups(self.view.get(), shown) {
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             head.add_css_class("group");
             let name = label(&app.to_uppercase(), &["section"]);
@@ -716,16 +1105,17 @@ impl Board {
                 .filter(|n| n.state == State::Unread)
                 .map(|n| n.id)
                 .collect();
-            if !history && open.len() > 1 {
+            if !history && !is_waiting_group && open.len() > 1 {
                 let b = gtk::Button::with_label(&format!("Dismiss {}", open.len()));
                 b.add_css_class("flat-chip");
                 b.set_focus_on_click(false);
-                describe(&b, &format!("Dismiss every notification from {app}"));
+                describe(
+                    &b,
+                    &format!("Dismiss every routine notification from {app}"),
+                );
                 let errors = self.errors.clone();
                 b.connect_clicked(move |_| {
-                    for id in &open {
-                        card::send(&errors, Request::Dismiss { id: *id });
-                    }
+                    card::send(&errors, Request::DismissMany { ids: open.clone() });
                 });
                 head.append(&b);
             }
@@ -980,19 +1370,25 @@ impl Board {
             gdk::Key::x | gdk::Key::Delete => self.dismiss_selected(),
             gdk::Key::d => self.send(Request::Dnd { on: None }),
             gdk::Key::c => {
-                let n = self.snap.borrow().as_ref().map(|s| s.unread).unwrap_or(0);
-                if n == 0 {
+                let Some(plan) = self.current_clear_plan() else {
                     return glib::Propagation::Stop;
-                }
-                if self.again.borrow_mut().press("clear", Instant::now()) {
-                    self.send(Request::ClearAll);
+                };
+                let was_btn = self
+                    .again
+                    .borrow()
+                    .armed(Instant::now())
+                    .is_some_and(|k| k.starts_with("btn:"));
+                let key = format!("key:{}", plan.confirm_key());
+                if self.again.borrow_mut().press(&key, Instant::now()) {
+                    self.disarm_clear();
                     self.notice.end_flash();
+                    self.send(plan.request());
                 } else {
-                    self.notice.flash(
-                        &format!("Press c again to dismiss all {n} unread"),
-                        Tone::Info,
-                        widgets::AGAIN,
-                    );
+                    self.notice
+                        .flash(&plan.key_prompt(), Tone::Info, widgets::AGAIN);
+                    if was_btn {
+                        self.render();
+                    }
                 }
             }
             _ => return glib::Propagation::Proceed,
@@ -1061,5 +1457,165 @@ mod tests {
         assert!(!matches(&n, "mail nowhere"));
         // Markup is not text.
         assert!(!matches(&n, "<b>"));
+    }
+
+    fn crit_note(id: u32, app: &str, updated: u64) -> Note {
+        Note {
+            urgency: telegraph_core::model::Urgency::Critical,
+            ..note(id, app, updated)
+        }
+    }
+
+    fn wait_note(id: u32, app: &str, updated: u64) -> Note {
+        Note {
+            timeout: 0,
+            actions: vec![telegraph_core::model::Action {
+                key: "reply".into(),
+                label: "Reply".into(),
+            }],
+            ..note(id, app, updated)
+        }
+    }
+
+    #[test]
+    fn view_groups_pins_alerts_and_separates_mixed_app() {
+        let notes = vec![
+            note(1, "mail", 100),
+            wait_note(2, "chat", 20),
+            crit_note(3, "mail", 10),
+            note(4, "chat", 90),
+        ];
+        let g = view_groups(View::Unread, &notes);
+        let summary: Vec<(&str, Vec<u32>, bool)> = g
+            .iter()
+            .map(|(a, l, w)| (a.as_str(), l.iter().map(|n| n.id).collect(), *w))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("mail", vec![3], true),
+                ("chat", vec![2], true),
+                ("mail", vec![1], false),
+                ("chat", vec![4], false),
+            ]
+        );
+        let wait_notes = [wait_note(2, "chat", 20), crit_note(3, "mail", 10)];
+        let wg = view_groups(View::Waiting, &wait_notes);
+        assert_eq!(wg[0].0, "mail");
+        assert_eq!(wg[1].0, "chat");
+        let hg = view_groups(View::History, &notes);
+        assert_eq!(hg[0].1[0].id, 1);
+        assert!(hg.iter().all(|(_, _, w)| !w));
+    }
+
+    #[test]
+    fn clear_plan_two_tier_and_filtered() {
+        let mixed = vec![
+            crit_note(1, "pager", 30),
+            wait_note(2, "chat", 20),
+            note(3, "chat", 15),
+            note(4, "mail", 10),
+        ];
+        let snap = Snapshot {
+            unread: 4,
+            needs_you: 1,
+            waiting: 2,
+            notes: mixed.clone(),
+            ..Default::default()
+        };
+        let p = clear_plan(View::Unread, &snap, &mixed, None, "").unwrap();
+        assert_eq!(
+            p,
+            ClearPlan::AllRoutine {
+                count: 2,
+                kept_waiting: 2
+            }
+        );
+        assert!(!p.needs_confirm());
+        assert_eq!(p.button_label(false), "Clear routine (2)");
+        assert_eq!(p.request(), Request::ClearRoutine);
+
+        let pw = clear_plan(View::Waiting, &snap, &mixed[..2], None, "").unwrap();
+        assert_eq!(pw, ClearPlan::AllWaiting { count: 2 });
+        assert!(pw.needs_confirm());
+        assert_eq!(pw.button_label(false), "Clear waiting (2)");
+        assert_eq!(pw.button_label(true), "Confirm clear (2)?");
+        assert_eq!(pw.request(), Request::ClearWaiting);
+
+        assert!(clear_plan(View::History, &snap, &mixed, None, "").is_none());
+
+        // Only waiting left on Unread -> switches to Clear waiting.
+        let wait_only = mixed[..2].to_vec();
+        let snap_wait = Snapshot {
+            unread: 2,
+            needs_you: 1,
+            waiting: 2,
+            notes: wait_only.clone(),
+            ..Default::default()
+        };
+        let p = clear_plan(View::Unread, &snap_wait, &wait_only, None, "").unwrap();
+        assert_eq!(p, ClearPlan::AllWaiting { count: 2 });
+
+        // Only routine left on Unread.
+        let rout_only = mixed[2..].to_vec();
+        let snap_rout = Snapshot {
+            unread: 2,
+            notes: rout_only.clone(),
+            ..Default::default()
+        };
+        let p = clear_plan(View::Unread, &snap_rout, &rout_only, None, "").unwrap();
+        assert_eq!(
+            p,
+            ClearPlan::AllRoutine {
+                count: 2,
+                kept_waiting: 0
+            }
+        );
+
+        // Empty snapshot.
+        assert!(clear_plan(View::Unread, &Snapshot::default(), &[], None, "").is_none());
+
+        // Filtered by mixed app ("chat" has 1 waiting + 1 routine).
+        let chat = vec![mixed[1].clone(), mixed[2].clone()];
+        let p = clear_plan(View::Unread, &snap, &chat, Some("chat"), "").unwrap();
+        assert_eq!(
+            p,
+            ClearPlan::FilteredRoutine {
+                ids: vec![3],
+                kept_waiting: 1,
+                app: Some("chat".into())
+            }
+        );
+        assert_eq!(p.button_label(false), "Clear routine (1)");
+        assert_eq!(p.request(), Request::DismissMany { ids: vec![3] });
+
+        // Filtered by routine-only app ("mail").
+        let mail = vec![mixed[3].clone()];
+        let p = clear_plan(View::Unread, &snap, &mail, Some("mail"), "").unwrap();
+        assert_eq!(p.button_label(false), "Clear shown (1)");
+        assert!(!p.needs_confirm());
+
+        // Filtered by waiting-only app ("pager").
+        let pager = vec![mixed[0].clone()];
+        let p = clear_plan(View::Unread, &snap, &pager, Some("pager"), "").unwrap();
+        assert_eq!(
+            p,
+            ClearPlan::FilteredWaiting {
+                ids: vec![1],
+                app: Some("pager".into())
+            }
+        );
+        assert!(p.needs_confirm());
+
+        // Filtered by search query.
+        let p = clear_plan(View::Unread, &snap, &mail, None, "mail").unwrap();
+        assert_eq!(
+            p,
+            ClearPlan::FilteredRoutine {
+                ids: vec![4],
+                kept_waiting: 0,
+                app: None
+            }
+        );
     }
 }

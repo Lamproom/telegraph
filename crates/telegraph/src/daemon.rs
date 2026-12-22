@@ -379,6 +379,12 @@ fn handle(d: Shared, stream: Stream) {
                 apply(&d, &mut st, fx);
                 Reply::ok()
             }
+            Request::DismissMany { ids } => {
+                let mut st = d.lock();
+                let fx = st.desk.dismiss_many(&ids, now_ms());
+                apply(&d, &mut st, fx);
+                Reply::ok()
+            }
             Request::Invoke { id, action } => {
                 let mut st = d.lock();
                 match st.desk.invoke(id, &action, now_ms()) {
@@ -398,6 +404,18 @@ fn handle(d: Shared, stream: Stream) {
             Request::ClearAll => {
                 let mut st = d.lock();
                 let fx = st.desk.clear_all(now_ms());
+                apply(&d, &mut st, fx);
+                Reply::ok()
+            }
+            Request::ClearRoutine => {
+                let mut st = d.lock();
+                let fx = st.desk.clear_routine(now_ms());
+                apply(&d, &mut st, fx);
+                Reply::ok()
+            }
+            Request::ClearWaiting => {
+                let mut st = d.lock();
+                let fx = st.desk.clear_waiting(now_ms());
                 apply(&d, &mut st, fx);
                 Reply::ok()
             }

@@ -96,8 +96,16 @@ line=$(timeout 2 "$bin" bar | head -n 1 || true)
 echo "$line" | grep -q '"class":\["red"\]' || fail "$line"
 ok
 
-check "telegraph clear dismisses everything"
+check "telegraph clear dismisses routine and keeps critical"
+notify-send -a e2e "Routine" "noise"
+"$bin" status --json | grep -q '"unread": 2' || fail "$("$bin" status --json)"
 "$bin" clear
+"$bin" status --json | grep -q '"unread": 1' || fail "$("$bin" status --json)"
+"$bin" status --json | grep -q '"level": "red"' || fail "$("$bin" status --json)"
+ok
+
+check "telegraph clear --all dismisses everything"
+"$bin" clear --all
 "$bin" status --json | grep -q '"unread": 0' || fail "$("$bin" status --json)"
 ok
 

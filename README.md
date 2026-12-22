@@ -66,21 +66,26 @@ or a failed nightly build was waiting. Telegraph replaces all three.
 
 A click on the bell opens the drawer out of it, on whichever monitor you
 clicked, with the same look and keys as every other drawer in the suite.
-**Unread** holds everything you have not dealt with, grouped by app, newest
-first; **Waiting** holds only the ones that need an answer;
-**History** is the last 30 days, with a badge saying how each one ended.
-Above the list are a search box, a chip per app to filter by, do not disturb
-and Clear all. Each notification shows its icon or picture, its summary,
-body (bold, italic and links, nothing else), a progress bar if it sent one
-and its action buttons.
+**Unread** holds everything you have not dealt with, waiting and critical
+alerts pinned at the top, grouped by app, newest first; **Waiting** holds
+only the ones that need an answer; **History** is the last 30 days, with a
+badge saying how each one ended. Above the list are a search box, a chip
+per app to filter by, do not disturb and Clear. Clear is two-tier: it
+sweeps routine notifications first (**Clear routine**) so waiting and
+critical alerts stay put, then switches to **Clear waiting** (requiring a
+second click to confirm) once only alerts remain or when you are on the
+**Waiting** tab. An active app chip or search narrows Clear to what is
+shown, and Clear is hidden on **History**. Each notification shows its icon
+or picture, its summary, body (bold, italic and links, nothing else), a
+progress bar if it sent one and its action buttons.
 
 <kbd>j</kbd>/<kbd>k</kbd> or the arrows move, <kbd>Enter</kbd> starts a
 [T3 Code](https://t3.codes) thread about the selected notification,
 <kbd>o</kbd> opens it in its app (its default action), <kbd>x</kbd> or
 <kbd>Delete</kbd> dismisses it, <kbd>d</kbd> toggles do not disturb,
-<kbd>c</kbd> twice clears everything, <kbd>/</kbd> searches,
-<kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>3</kbd> switch tabs and <kbd>Esc</kbd>
-backs out of a search, then closes the drawer.
+<kbd>c</kbd> twice clears the current tier (routine first, then waiting),
+<kbd>/</kbd> searches, <kbd>Tab</kbd> or <kbd>1</kbd>-<kbd>3</kbd> switch
+tabs and <kbd>Esc</kbd> backs out of a search, then closes the drawer.
 
 The thread is a draft with no project and the message in a code block, so
 you can add your question; nothing runs until you send it. It works from
@@ -98,7 +103,7 @@ telegraph toggle [--center]       open or close the drawer from the clicked bell
 telegraph show [--center] | hide  open or close the drawer
 telegraph dnd [on|off|toggle]     do not disturb (no argument: whether it is on)
 telegraph ls [--app NAME] [--since SPAN] [--unread] [--limit N] [--json]
-telegraph clear                   dismiss every unread notification
+telegraph clear [--all]           dismiss routine unread notifications (--all includes waiting/critical)
 telegraph status [--json]         unread counts and do not disturb
 telegraph bar                     the waybar module (prints JSON lines)
 telegraph daemon [--replace]      run the daemon in the foreground

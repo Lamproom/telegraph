@@ -61,8 +61,11 @@ or
 .B \-\-json
 prints every field and the raw hints.
 .TP
-.B clear
-Dismiss every unread notification.
+.BR clear " [" \-\-all ]
+Dismiss routine unread notifications, leaving waiting and critical ones.
+With
+.BR \-\-all ,
+dismiss every unread notification including waiting and critical ones.
 .TP
 .BR status " [" \-\-json ]
 Unread counts, the lamp's colour and do not disturb.

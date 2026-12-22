@@ -235,8 +235,14 @@ def panel(d: Desk) -> kit.Drawn:
     n_apps = len(apps)
     count = kit.Label(f"{len(d.notes)} notifications from {n_apps} apps", ["dim", "count"], ellipsize=True,
                       hexpand=True)
-    line = kit.HBox([count, kit.actions([kit.Button(kit.Label(f"{BELL_OFF}  Do not disturb")),
-                                          kit.Button(kit.Label("Clear all"))])], 8)
+    buttons = [kit.Button(kit.Label(f"{BELL_OFF}  Do not disturb"))]
+    if d.tab != "History":
+        routine = d.unread - d.waiting
+        if d.tab == "Unread" and routine > 0:
+            buttons.append(kit.Button(kit.Label(f"Clear routine ({routine})"), "clear-routine"))
+        elif d.waiting > 0:
+            buttons.append(kit.Button(kit.Label(f"Clear waiting ({d.waiting})"), "clear-waiting"))
+    line = kit.HBox([count, kit.actions(buttons)], 8)
     rows, k = [], 0
     for app, notes in apps:
         head = [kit.Label(app.upper(), "section", hexpand=True, ellipsize=True)]

@@ -18,7 +18,7 @@ Usage:
   telegraph ls [--app NAME] [--since SPAN] [--unread] [--limit N] [--json]
                                     the history, newest first; SPAN is 45s, 30m,
                                     2h, 1d or 2w
-  telegraph clear                   dismiss every unread notification
+  telegraph clear [--all]           dismiss routine unread notifications (--all includes waiting/critical)
   telegraph status [--json]         unread counts and do not disturb
   telegraph doctor [--json]         check config, daemon, unread count and DND
   telegraph bar                     the waybar module (prints JSON lines)
@@ -73,7 +73,15 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         Some("dnd") => dnd(rest.first().map(String::as_str)),
         Some("clear") => {
-            send(&Request::ClearAll)?;
+            if let Some(other) = rest.iter().find(|a| a.as_str() != "--all") {
+                return Err(anyhow!("usage: telegraph clear [--all], not `{other}`"));
+            }
+            let req = if flag(rest, "--all") {
+                Request::ClearAll
+            } else {
+                Request::ClearRoutine
+            };
+            send(&req)?;
             Ok(0)
         }
         Some("ls" | "list") => ls(rest),
@@ -493,6 +501,7 @@ mod tests {
             "dnd",
             "ls",
             "clear",
+            "--all",
             "status",
             "bar",
             "daemon",
