@@ -111,8 +111,8 @@ The bar shows one level, the highest any unread notification asks for:
 - `quiet`: nothing unread.
 
 The line is `{"text", "alt", "class", "tooltip"}`. The text is a bell glyph
-(crossed out under do not disturb, ringing when anything is unread) and the
-unread count. `class` is `[level]`, plus `"dnd"`. `alt` is the level, or
+(crossed out under do not disturb, ringing when anything is unread) and, when
+`[bar] show_count = true` (the default), the unread count. `class` is `[level]`, plus `"dnd"`. `alt` is the level, or
 `dnd-<level>`. The tooltip has counts and app names only: tooltips end up in
 screenshots, and the drawer is where text belongs. The daemon sends a line
 only when it changed.
@@ -192,7 +192,7 @@ reads it at start (`telegraph restart`).
   `margin_right` 10, `icon_size` 48.
 - `[dnd]`: `critical` true.
 - `[history]`: `keep_days` 30.
-- `[bar]`: `namespace` "waybar".
+- `[bar]`: `namespace` "waybar", `show_count` true.
 - `[drawer]`: `width` 440, `max_height` 0.8, `gap` 8.
 - `[theme]`: `font`.
 

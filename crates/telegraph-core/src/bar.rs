@@ -24,7 +24,7 @@ pub const BELL: &str = "\u{f009c}";
 pub const BELL_RING: &str = "\u{f009a}";
 pub const BELL_OFF: &str = "\u{f009b}";
 
-pub fn line(s: &Snapshot) -> BarLine {
+pub fn line(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     let level = s.level;
     let glyph = if s.dnd {
         BELL_OFF
@@ -33,7 +33,7 @@ pub fn line(s: &Snapshot) -> BarLine {
     } else {
         BELL_RING
     };
-    let text = if s.unread == 0 {
+    let text = if s.unread == 0 || !cfg.show_count {
         glyph.to_string()
     } else {
         format!("{glyph} {}", s.unread)
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn quiet() {
-        let l = line(&Snapshot::default());
+        let l = line(&Snapshot::default(), &crate::config::BarConfig::default());
         assert_eq!(l.text, BELL);
         assert_eq!(l.class, vec!["quiet"]);
         assert_eq!(l.alt, "quiet");
@@ -146,6 +146,7 @@ mod tests {
 
     #[test]
     fn colored_by_the_most_urgent() {
+        let cfg = crate::config::BarConfig::default();
         let s = Snapshot {
             level: Level::Red,
             unread: 3,
@@ -157,7 +158,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let l = line(&s);
+        let l = line(&s, &cfg);
         assert_eq!(l.text, format!("{BELL_RING} 3"));
         assert_eq!(l.class, vec!["red"]);
         assert_eq!(
@@ -167,6 +168,16 @@ mod tests {
         assert!(!l.tooltip.contains("secret"));
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.starts_with(r#"{"text":"#));
+        let hidden = crate::config::BarConfig {
+            show_count: false,
+            ..cfg
+        };
+        let l = line(&s, &hidden);
+        assert_eq!(l.text, BELL_RING);
+        assert_eq!(
+            l.tooltip,
+            "3 unread, 1 needs you\nSlack 2 \u{b7} Switchyard &amp; co 1"
+        );
     }
 
     #[test]
@@ -177,7 +188,7 @@ mod tests {
             unread: 2,
             ..Default::default()
         };
-        let l = line(&s);
+        let l = line(&s, &crate::config::BarConfig::default());
         assert_eq!(l.text, format!("{BELL_OFF} 2"));
         assert_eq!(l.class, vec!["frost", "dnd"]);
         assert_eq!(l.alt, "dnd-frost");

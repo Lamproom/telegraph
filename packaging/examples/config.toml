@@ -28,6 +28,8 @@ keep_days = 30
 [bar]
 # The bar's layer-shell namespace, to find its edge.
 namespace = "waybar"
+# Show the unread count beside the bell glyph.
+show_count = true
 
 [drawer]
 width = 440.0
