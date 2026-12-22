@@ -310,7 +310,7 @@ RESET = 13.4  # the desk goes back to how the loop starts
 STILL = 5.8  # reduced motion: the drawer open, the build waiting
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, with nothing playing. Telegraph's bell at the front of the desk pill is "
+    "A dark desktop under a floating Gantry bar of frosted pills, with nothing playing. Telegraph's bell at the front of the desk pill is "
     "frost with 1 unread. A Discord message from Ada slides in at the top right with a Reply button, and the bell "
     "turns amber with 2: it waits on an answer. A failed nightly build from Switchyard slides in above it with a "
     "red edge and a Show log button, and the bell turns red with 3, the only thing that turns it red. The camera "
