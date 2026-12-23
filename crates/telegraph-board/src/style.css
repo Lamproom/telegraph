@@ -79,3 +79,16 @@ window.popups { background: transparent; }
 .popup .body { color: @ba_fg; font-size: 12.5px; }
 .popup .pic.glyph { font-size: 26px; }
 .popup .actions button { font-size: 12px; padding: 4px 10px; }
+
+/* ---- bar-anchor v0.7.0 scale presets (drawer only) ---- */
+window.drawer.scale-comfort button.chip,
+window.drawer.scale-comfort .count { font-size: 12.5px; }
+window.drawer.scale-comfort .group button.flat-chip { font-size: 12px; }
+window.drawer.scale-comfort .note .name { font-size: 15px; }
+window.drawer.scale-comfort .note .sub { font-size: 13px; }
+
+window.drawer.scale-large button.chip,
+window.drawer.scale-large .count { font-size: 13.5px; }
+window.drawer.scale-large .group button.flat-chip { font-size: 13px; }
+window.drawer.scale-large .note .name { font-size: 16px; }
+window.drawer.scale-large .note .sub { font-size: 14.5px; }
