@@ -515,8 +515,9 @@ impl Board {
 
         let footer = Footer::new();
         footer.set_hints(&[
+            // Enter and a click open the selected card; a sixth hint
+            // ellipsizes the rest at every scale.
             ("j/k", "move"),
-            ("\u{23ce}", "open"),
             ("x", "dismiss"),
             ("/", "search"),
             ("d", "quiet"),
