@@ -36,6 +36,9 @@ button.chip.active { background: alpha(@ba_accent, 0.16); border-color: alpha(@b
 .group:first-child { margin-top: 0; }
 .group button.flat-chip { font-size: 10.5px; padding: 0 8px; min-height: 0; }
 .note .name { font-size: 13px; }
+/* Summaries and bodies are other apps' text, often commands: a ligature
+   font such as PragmataPro Liga draws `--all` as a long dash. */
+.summary, .body { font-feature-settings: "liga" 0, "calt" 0; }
 .note .time { font-feature-settings: "tnum"; }
 .note .sub { font-size: 11.5px; }
 .note.read { opacity: 0.72; }
