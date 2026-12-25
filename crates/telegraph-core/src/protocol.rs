@@ -70,8 +70,22 @@ pub enum Request {
         #[serde(default)]
         on: Option<bool>,
     },
+    /// Hides the popups for `ms` milliseconds (at most [`MAX_CAPTURE_MS`]),
+    /// so a screenshot (Lineside's clean capture) leaves them out. The reply
+    /// comes once the drawer has been told.
+    HideForCapture {
+        #[serde(default = "capture_ms")]
+        ms: u64,
+    },
     /// Stops the daemon, for `telegraph restart`.
     Quit,
+}
+
+/// The longest a `hide_for_capture` may keep popups away.
+pub const MAX_CAPTURE_MS: u64 = 2000;
+
+fn capture_ms() -> u64 {
+    400
 }
 
 /// The desktop session a click came from, for starting the drawer in it.
@@ -164,6 +178,10 @@ pub enum Event {
         anchor: Option<Anchor>,
     },
     Hide,
+    /// Keep the popups off screen for `ms` milliseconds, for a screenshot.
+    HideForCapture {
+        ms: u64,
+    },
     /// The daemon is going away for good: the drawer exits too.
     Quit,
 }
@@ -252,6 +270,10 @@ mod tests {
         assert_eq!(s, r#"{"cmd":"dismiss_many","ids":[2,5]}"#);
         let r: Request = serde_json::from_str(&s).unwrap();
         assert_eq!(r, Request::DismissMany { ids: vec![2, 5] });
+        let r: Request = serde_json::from_str(r#"{"cmd":"hide_for_capture","ms":300}"#).unwrap();
+        assert_eq!(r, Request::HideForCapture { ms: 300 });
+        let r: Request = serde_json::from_str(r#"{"cmd":"hide_for_capture"}"#).unwrap();
+        assert_eq!(r, Request::HideForCapture { ms: 400 });
     }
 
     #[test]

@@ -138,11 +138,17 @@ Newline-delimited JSON, one request a line, one reply a line:
 (`kind` `board` or `bar`), `toggle` and `show` (with the bar anchor and the
 caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action}`,
 `hover {id, on}`, `dismiss_many {ids}`, `clear_routine`, `clear_waiting`,
-`clear_all`, `dnd {on}` (null flips), `quit`.
+`clear_all`, `dnd {on}` (null flips), `hide_for_capture {ms}`, `quit`.
+
+`hide_for_capture` is Lineside's clean capture: the popups leave the
+screen for `ms` milliseconds (400 when left out, at most 2000) and come
+back with whatever is still open, so a screenshot taken in between has
+none. The daemon answers once it has told the board; notifications keep
+their clocks meanwhile.
 
 A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
 `{"event":"snapshot","snapshot":{...}}` on every change, `show`, `toggle`,
-`hide` and `quit`. A snapshot has `dnd`, `level`, `unread`, `needs_you`
+`hide`, `hide_for_capture {ms}` and `quit`. A snapshot has `dnd`, `level`, `unread`, `needs_you`
 (critical count), `waiting` (critical and waiting count), `popups` (top
 first) and the newest 200 open notifications sorted with waiting and
 critical ones first (`red` before `amber`, then newest). The drawer reads

@@ -373,6 +373,14 @@ fn handle(d: Shared, stream: Stream) {
                 broadcast(&mut st.boards, &event_line(&Event::Hide));
                 Reply::ok()
             }
+            Request::HideForCapture { ms } => {
+                let ms = ms.min(telegraph_core::protocol::MAX_CAPTURE_MS);
+                broadcast(
+                    &mut d.lock().boards,
+                    &event_line(&Event::HideForCapture { ms }),
+                );
+                Reply::ok()
+            }
             Request::Dismiss { id } => {
                 let mut st = d.lock();
                 let fx = st.desk.dismiss(id, now_ms());

@@ -10,9 +10,10 @@
 
 use crate::card::{self, CLOSE, Errors, describe};
 use bar_anchor::widgets::label;
+use gtk::glib;
 use gtk::prelude::*;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use telegraph_core::config::Config;
 use telegraph_core::model::{Note, Shown};
@@ -31,6 +32,10 @@ pub struct Popups {
     cards: RefCell<Vec<Card>>,
     errors: Errors,
     cfg: RefCell<Config>,
+    /// Bumped by each [`Popups::cloak`], so only the latest one ends it.
+    cloaks: Cell<u64>,
+    /// A cloak is running: the window stays hidden whatever the snapshots say.
+    cloaked: Cell<bool>,
 }
 
 impl Popups {
@@ -59,6 +64,8 @@ impl Popups {
             cards: RefCell::new(vec![]),
             errors,
             cfg: RefCell::new(cfg.clone()),
+            cloaks: Cell::new(0),
+            cloaked: Cell::new(false),
         });
         p.set_config(cfg);
         p
@@ -141,13 +148,34 @@ impl Popups {
         cards.sort_by_key(|c| popups.iter().position(|p| p.note.id == c.id));
         let any = !cards.is_empty();
         drop(cards);
-        if any {
+        if any && !self.cloaked.get() {
             self.window.set_visible(true);
             // Let the window shrink to the cards left.
             self.window.set_default_size(-1, -1);
         } else {
             self.window.set_visible(false);
         }
+    }
+
+    /// Keeps the popups off screen for `ms` milliseconds, for a screenshot
+    /// (Lineside's clean capture), then puts back whatever is still open.
+    /// A second cloak while one runs extends it.
+    pub fn cloak(self: &Rc<Self>, ms: u64) {
+        let n = self.cloaks.get() + 1;
+        self.cloaks.set(n);
+        self.cloaked.set(true);
+        self.window.set_visible(false);
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            let Some(p) = me.upgrade() else { return };
+            if p.cloaks.get() != n {
+                return;
+            }
+            p.cloaked.set(false);
+            if !p.cards.borrow().is_empty() {
+                p.window.set_visible(true);
+            }
+        });
     }
 
     /// Takes every card away: the daemon is gone, so nothing says what may
