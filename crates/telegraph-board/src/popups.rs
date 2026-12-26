@@ -249,7 +249,10 @@ impl Popups {
         if let Some(p) = card::progress(n) {
             root.append(&p);
         }
-        if let Some(row) = card::actions(n, &self.errors, || {}) {
+        let errors = self.errors.clone();
+        if let Some(row) = card::actions(n, move |id, action, token| {
+            card::invoke(&errors, id, action, token, None);
+        }) {
             root.append(&row);
         }
 
@@ -258,12 +261,22 @@ impl Popups {
         let click = gtk::GestureClick::new();
         click.set_button(gtk::gdk::BUTTON_PRIMARY);
         {
-            let (errors, req) = (self.errors.clone(), card::click(n));
+            let (errors, id, invoke_default, desktop_entry) = (
+                self.errors.clone(),
+                n.id,
+                n.live && n.has_default(),
+                n.desktop_entry.clone(),
+            );
             click.connect_released(move |g, _, _, _| {
                 if g.current_event_state()
                     .contains(gtk::gdk::ModifierType::BUTTON1_MASK)
                 {
-                    card::send(&errors, req.clone());
+                    if invoke_default {
+                        let token = g.widget().as_ref().and_then(card::activation_token);
+                        card::invoke(&errors, id, "default".into(), token, desktop_entry.clone());
+                    } else {
+                        card::send(&errors, Request::Dismiss { id });
+                    }
                 }
             });
         }

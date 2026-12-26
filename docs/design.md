@@ -30,7 +30,9 @@ spec 1.2:
 - `GetServerInformation`: `Telegraph`, `Lamproom`, the crate version, `1.2`.
 - `GetCapabilities`: `actions`, `body`, `body-hyperlinks`, `body-markup`,
   `icon-static`, `persistence`.
-- `Notify`, `CloseNotification`, and the signals `NotificationClosed` and
+- `Notify`, `CloseNotification`, and the signals `NotificationClosed`,
+  `ActivationToken` and `ActionInvoked`. When the board supplies an
+  activation token, `ActivationToken(id, token)` is emitted immediately before
   `ActionInvoked`.
 
 Hints read: `urgency`, `category`, `desktop-entry`, `image-data` (and the
@@ -57,7 +59,7 @@ A notification is **open** from its `Notify` until one of these ends it:
 | Ends it | State in history | `NotificationClosed` reason |
 | --- | --- | --- |
 | You dismiss it (x, middle click, `x` key, Clear routine, Clear waiting, `telegraph clear`) | `dismissed` | 2 |
-| You take an action, and it is not resident | `acted` | 2, after `ActionInvoked` |
+| You take an action, and it is not resident | `acted` | 2, after `ActionInvoked` (`ActivationToken` first when available) |
 | Its app calls `CloseNotification` | `closed` | 3 |
 | A transient one's popup leaves the screen | never stored | 1 |
 
@@ -78,8 +80,12 @@ notification, and these rules hold:
    answered when `popups.sticky` is on; -1 takes the urgency's timeout from
    the config, where 0 also means stay. The pointer on a popup stops its
    clock, and leaving gives it at least 2 seconds.
-5. An action on a resident notification sends `ActionInvoked`, takes its
-   popup away and leaves it open.
+5. An action on a resident notification emits `ActivationToken` (when the
+   board supplies one) and `ActionInvoked`, takes its popup away and leaves
+   it open. For a `default` card action (click or drawer `o` / fallback
+   Enter), if the board gets no token or Hyprland's `misc:focus_on_activate`
+   is `false`, it falls back to focusing a matching window by `desktop_entry`
+   over Hyprland's IPC socket.
 6. If no board is connected (it crashed), the daemon lets every held clock
    run again, so nothing waits on a pointer that is gone.
 7. Do not disturb: new notifications go straight to the drawer, except
@@ -136,7 +142,7 @@ Newline-delimited JSON, one request a line, one reply a line:
 `{"cmd":"toggle","anchor":{...}}` answered by `{"ok":true}` or
 `{"ok":false,"error":"..."}`. Commands: `ping`, `snapshot`, `subscribe`
 (`kind` `board` or `bar`), `toggle` and `show` (with the bar anchor and the
-caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action}`,
+caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action, token?}`,
 `hover {id, on}`, `dismiss_many {ids}`, `clear_routine`, `clear_waiting`,
 `clear_all`, `dnd {on}` (null flips), `hide_for_capture {ms}`, `quit`.
 

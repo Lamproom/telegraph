@@ -292,6 +292,10 @@ fn listen(conn: &zbus::Connection) -> mpsc::Receiver<(String, Vec<String>)> {
                     .body()
                     .deserialize::<(u32, u32)>()
                     .map(|(a, b)| vec![a.to_string(), b.to_string()]),
+                "ActivationToken" => m
+                    .body()
+                    .deserialize::<(u32, String)>()
+                    .map(|(a, b)| vec![a.to_string(), b]),
                 "ActionInvoked" => m
                     .body()
                     .deserialize::<(u32, String)>()
@@ -434,6 +438,90 @@ fn actions_signal_in_order() {
     let snap = rig.snapshot();
     assert!(!ids(&snap).contains(&id));
     assert!(snap.notes.iter().any(|n| n.id == id));
+}
+
+#[test]
+fn activation_token_precedes_action_invoked() {
+    let rig = Rig::new("activation-token");
+    let id = rig.notify(
+        "Slack",
+        0,
+        "Ada",
+        "ping",
+        &["default", "Show"],
+        HashMap::new(),
+        -1,
+    );
+    let bad = rig.request(serde_json::json!({
+        "cmd": "invoke",
+        "id": id,
+        "action": "nope",
+        "token": "xdg-tok-bad"
+    }));
+    assert!(!bad.ok);
+    rig.no_signal(Duration::from_millis(150));
+
+    let r = rig.request(serde_json::json!({
+        "cmd": "invoke",
+        "id": id,
+        "action": "default",
+        "token": "xdg-tok-42"
+    }));
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(
+        rig.signal(),
+        (
+            "ActivationToken".into(),
+            vec![id.to_string(), "xdg-tok-42".into()]
+        )
+    );
+    assert_eq!(
+        rig.signal(),
+        (
+            "ActionInvoked".into(),
+            vec![id.to_string(), "default".into()]
+        )
+    );
+    assert_eq!(
+        rig.signal(),
+        (
+            "NotificationClosed".into(),
+            vec![id.to_string(), "2".into()]
+        )
+    );
+
+    // An empty token is omitted.
+    let id2 = rig.notify(
+        "chat",
+        0,
+        "Bob",
+        "hi",
+        &["reply", "Reply"],
+        HashMap::new(),
+        -1,
+    );
+    let r = rig.request(serde_json::json!({
+        "cmd": "invoke",
+        "id": id2,
+        "action": "reply",
+        "token": ""
+    }));
+    assert!(r.ok, "{:?}", r.error);
+    assert_eq!(
+        rig.signal(),
+        (
+            "ActionInvoked".into(),
+            vec![id2.to_string(), "reply".into()]
+        )
+    );
+    assert_eq!(
+        rig.signal(),
+        (
+            "NotificationClosed".into(),
+            vec![id2.to_string(), "2".into()]
+        )
+    );
+    rig.no_signal(Duration::from_millis(150));
 }
 
 #[test]

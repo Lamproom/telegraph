@@ -432,6 +432,13 @@ struct ChipButton {
     button: gtk::Button,
 }
 
+struct PendingInvoke {
+    id: u32,
+    action: String,
+    token: Option<String>,
+    focus_desktop_entry: Option<String>,
+}
+
 pub struct Board {
     pub drawer: Rc<Drawer>,
     pub popups: Rc<Popups>,
@@ -471,6 +478,7 @@ pub struct Board {
     history_shown: Cell<usize>,
     again: RefCell<Again>,
     clear_gen: Cell<u64>,
+    pending_invoke: RefCell<Option<PendingInvoke>>,
     /// Drawing a screenshot: the history comes from the snapshot.
     shooting: Cell<bool>,
 }
@@ -629,6 +637,7 @@ impl Board {
             history_shown: Cell::new(HISTORY_PAGE),
             again: RefCell::new(Again::default()),
             clear_gen: Cell::new(0),
+            pending_invoke: RefCell::new(None),
             shooting: Cell::new(!layer),
         });
         b.connect();
@@ -688,6 +697,7 @@ impl Board {
             if b.drawer.is_open() {
                 return;
             }
+            b.flush_pending_invoke(true);
             widgets::clear(&b.list);
             b.tiles.borrow_mut().clear();
             while let Some(c) = b.chips.first_child() {
@@ -852,6 +862,7 @@ impl Board {
     }
 
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.flush_pending_invoke(false);
         let w = Rc::downgrade(self);
         self.drawer.open(anchor, move |opening| {
             if let Some(b) = w.upgrade() {
@@ -1321,12 +1332,11 @@ impl Board {
         }
         if n.state == State::Unread {
             let w = Rc::downgrade(self);
-            let after = move || {
+            if let Some(row) = card::actions(n, move |id, action, token| {
                 if let Some(b) = w.upgrade() {
-                    b.hide();
+                    b.invoke_and_hide(id, action, token, None);
                 }
-            };
-            if let Some(row) = card::actions(n, &self.errors, after) {
+            }) {
                 root.append(&row);
             }
         }
@@ -1437,11 +1447,44 @@ impl Board {
             self.notice.flash(&what, Tone::Info, Tone::Info.lasts());
             return;
         }
-        self.send(Request::Invoke {
-            id: n.id,
-            action: "default".into(),
+        let token = card::activation_token(self.drawer.window());
+        self.invoke_and_hide(n.id, "default".into(), token, n.desktop_entry.clone());
+    }
+
+    /// Sends any deferred drawer invoke, syncing the Wayland display first when
+    /// called after hiding so Hyprland has processed the unmap and released the
+    /// exclusive keyboard grab before the app or fallback focuses a window.
+    fn flush_pending_invoke(&self, sync_display: bool) {
+        let Some(p) = self.pending_invoke.borrow_mut().take() else {
+            return;
+        };
+        if sync_display {
+            WidgetExt::display(self.drawer.window()).sync();
+        }
+        card::invoke(&self.errors, p.id, p.action, p.token, p.focus_desktop_entry);
+    }
+
+    /// Holds an invoke captured from the open drawer until the drawer unmaps
+    /// (releasing `KeyboardMode::Exclusive` on Hyprland), so neither Hyprland's
+    /// exclusive-layer focus refusal nor `refocusLastWindow` overrides focus.
+    fn invoke_and_hide(
+        self: &Rc<Self>,
+        id: u32,
+        action: String,
+        token: Option<String>,
+        focus_desktop_entry: Option<String>,
+    ) {
+        self.flush_pending_invoke(false);
+        *self.pending_invoke.borrow_mut() = Some(PendingInvoke {
+            id,
+            action,
+            token,
+            focus_desktop_entry,
         });
         self.hide();
+        if !self.drawer.window().is_visible() {
+            self.flush_pending_invoke(true);
+        }
     }
 
     fn dismiss_selected(&self) {

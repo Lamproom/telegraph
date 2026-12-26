@@ -16,6 +16,8 @@ mod card;
 #[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
+mod focus;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod popups;

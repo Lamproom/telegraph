@@ -141,6 +141,9 @@ fn apply(d: &Shared, st: &mut State, fx: Vec<Effect>) -> Option<Option<Session>>
                     reason: reason as u32,
                 });
             }
+            Effect::ActivationToken { id, token } => {
+                let _ = d.signals.send(Signal::ActivationToken { id, token });
+            }
             Effect::Invoked { id, key } => {
                 let _ = d.signals.send(Signal::Invoked { id, key });
             }
@@ -567,10 +570,10 @@ fn handle(d: Shared, stream: Stream) {
                 }
                 Reply::ok()
             }
-            Request::Invoke { id, action } => {
+            Request::Invoke { id, action, token } => {
                 let (reply, launch) = {
                     let mut st = d.lock();
-                    match st.desk.invoke(id, &action, now_ms()) {
+                    match st.desk.invoke(id, &action, token, now_ms()) {
                         Ok(fx) => (Reply::ok(), apply(&d, &mut st, fx)),
                         Err(e) => (Reply::err(e), None),
                     }

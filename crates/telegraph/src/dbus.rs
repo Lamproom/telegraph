@@ -98,12 +98,14 @@ impl Control {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Signal {
     Closed { id: u32, reason: u32 },
+    ActivationToken { id: u32, token: String },
     Invoked { id: u32, key: String },
     Dnd(bool),
 }
 
 /// Sends each signal on `conn`, one at a time and in order, so an app hears
-/// ActionInvoked before the NotificationClosed that follows it.
+/// ActivationToken before ActionInvoked, and ActionInvoked before the
+/// NotificationClosed that follows it.
 pub fn emit(conn: &Connection, s: &Signal) -> zbus::Result<()> {
     let none: Option<&str> = None;
     match s {
@@ -113,6 +115,13 @@ pub fn emit(conn: &Connection, s: &Signal) -> zbus::Result<()> {
             IFACE,
             "NotificationClosed",
             &(*id, *reason),
+        )),
+        Signal::ActivationToken { id, token } => zbus::block_on(conn.emit_signal(
+            none,
+            PATH,
+            IFACE,
+            "ActivationToken",
+            &(*id, token.as_str()),
         )),
         Signal::Invoked { id, key } => zbus::block_on(conn.emit_signal(
             none,

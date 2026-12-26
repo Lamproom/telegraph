@@ -53,6 +53,8 @@ pub enum Request {
     Invoke {
         id: u32,
         action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     /// The pointer entered or left a popup.
     Hover {
@@ -255,9 +257,38 @@ mod tests {
         let s = serde_json::to_string(&Request::Invoke {
             id: 4,
             action: "default".into(),
+            token: None,
         })
         .unwrap();
         assert_eq!(s, r#"{"cmd":"invoke","id":4,"action":"default"}"#);
+        let r: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            r,
+            Request::Invoke {
+                id: 4,
+                action: "default".into(),
+                token: None,
+            }
+        );
+        let s = serde_json::to_string(&Request::Invoke {
+            id: 4,
+            action: "default".into(),
+            token: Some("tok-123".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            s,
+            r#"{"cmd":"invoke","id":4,"action":"default","token":"tok-123"}"#
+        );
+        let r: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            r,
+            Request::Invoke {
+                id: 4,
+                action: "default".into(),
+                token: Some("tok-123".into()),
+            }
+        );
         let r: Request = serde_json::from_str(r#"{"cmd":"dnd"}"#).unwrap();
         assert_eq!(r, Request::Dnd { on: None });
         let s = serde_json::to_string(&Request::ClearAll).unwrap();

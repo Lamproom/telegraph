@@ -81,6 +81,8 @@ pub enum Effect {
     },
     /// Emit NotificationClosed.
     Closed { id: u32, reason: Reason },
+    /// Emit ActivationToken, strictly before ActionInvoked.
+    ActivationToken { id: u32, token: String },
     /// Emit ActionInvoked.
     Invoked { id: u32, key: String },
     /// Do not disturb changed: say so on the bus and keep it.
@@ -390,9 +392,16 @@ impl Desk {
         fx
     }
 
-    /// You took action `key`. Its app hears ActionInvoked, then (unless it
-    /// is resident) NotificationClosed.
-    pub fn invoke(&mut self, id: u32, key: &str, now: u64) -> Result<Vec<Effect>, String> {
+    /// You took action `key`. Its app hears ActivationToken (when given and
+    /// non-empty), then ActionInvoked, then (unless it is resident)
+    /// NotificationClosed.
+    pub fn invoke(
+        &mut self,
+        id: u32,
+        key: &str,
+        token: Option<String>,
+        now: u64,
+    ) -> Result<Vec<Effect>, String> {
         let n = self
             .open
             .get(&id)
@@ -408,10 +417,14 @@ impl Desk {
         }
         // A resident one stays open; a transient one exists only on screen.
         let stays = n.resident && !n.transient;
-        let mut fx = vec![Effect::Invoked {
+        let mut fx = Vec::with_capacity(4);
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
+            fx.push(Effect::ActivationToken { id, token });
+        }
+        fx.push(Effect::Invoked {
             id,
             key: key.to_string(),
-        }];
+        });
         if stays {
             self.popups.retain(|p| p.id != id);
         } else {
@@ -729,8 +742,8 @@ mod tests {
         assert_eq!(closed(&fx), vec![(b, Reason::Dismissed)]);
         assert_eq!(stored(&fx), vec![State::Dismissed]);
 
-        assert!(d.invoke(c, "nope", T0).is_err());
-        let fx = d.invoke(c, "join", T0 + 4).unwrap();
+        assert!(d.invoke(c, "nope", Some("tok".into()), T0).is_err());
+        let fx = d.invoke(c, "join", None, T0 + 4).unwrap();
         assert_eq!(
             fx[0],
             Effect::Invoked {
@@ -742,7 +755,47 @@ mod tests {
         assert_eq!(stored(&fx), vec![State::Acted]);
         assert!(on_screen(&d).is_empty());
         assert_eq!(d.level(), Level::Quiet);
-        assert!(d.invoke(c, "join", T0).is_err(), "gone after acting");
+        assert!(
+            d.invoke(c, "join", Some("tok".into()), T0).is_err(),
+            "gone after acting"
+        );
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn invoke_emits_activation_token_before_action_invoked() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let actions = vec!["default".into(), "Show".into()];
+        let (a, _) = d.notify(with(inc("a"), |i| i.actions = actions.clone()), T0);
+        let fx = d
+            .invoke(a, "default", Some("xdg-1".into()), T0 + 1)
+            .unwrap();
+        assert_eq!(
+            fx[0],
+            Effect::ActivationToken {
+                id: a,
+                token: "xdg-1".into()
+            }
+        );
+        assert_eq!(
+            fx[1],
+            Effect::Invoked {
+                id: a,
+                key: "default".into()
+            }
+        );
+        assert_eq!(closed(&fx), vec![(a, Reason::Dismissed)]);
+
+        // Empty token is omitted.
+        let (b, _) = d.notify(with(inc("b"), |i| i.actions = actions), T0 + 2);
+        let fx = d.invoke(b, "default", Some(String::new()), T0 + 3).unwrap();
+        assert_eq!(
+            fx[0],
+            Effect::Invoked {
+                id: b,
+                key: "default".into()
+            }
+        );
         d.check().unwrap();
     }
 
@@ -754,7 +807,7 @@ mod tests {
             i.hints.resident = true;
         });
         let (id, _) = d.notify(i, T0);
-        let fx = d.invoke(id, "open", T0).unwrap();
+        let fx = d.invoke(id, "open", None, T0).unwrap();
         assert!(closed(&fx).is_empty());
         assert!(on_screen(&d).is_empty(), "off the screen");
         assert_eq!(d.snapshot().unread, 1, "but still open");
@@ -840,7 +893,7 @@ mod tests {
             panic!()
         };
         let mut d = Desk::new(Timing::default(), id + 1, vec![(**note).clone()], false);
-        assert!(d.invoke(id, "a", T0).is_err());
+        assert!(d.invoke(id, "a", Some("tok".into()), T0).is_err());
         let fx = d.dismiss(id, T0);
         assert!(closed(&fx).is_empty(), "nobody to tell");
         assert_eq!(stored(&fx), vec![State::Dismissed]);
@@ -1075,7 +1128,7 @@ mod tests {
                     }
                     6 => {
                         if let Some(id) = pick(&ids, next(100)) {
-                            let _ = d.invoke(id, "a", now);
+                            let _ = d.invoke(id, "a", None, now);
                         }
                     }
                     7 => {

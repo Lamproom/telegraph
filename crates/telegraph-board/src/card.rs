@@ -27,20 +27,31 @@ thread_local! {
     static TEX_CACHE: RefCell<VecDeque<(TexKey, gtk::gdk::Texture)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn sender() -> &'static mpsc::Sender<(Request, Errors)> {
-    static TX: OnceLock<mpsc::Sender<(Request, Errors)>> = OnceLock::new();
+struct Outgoing {
+    req: Request,
+    errors: Errors,
+    focus_fallback: Option<(String, bool)>,
+}
+
+fn sender() -> &'static mpsc::Sender<Outgoing> {
+    static TX: OnceLock<mpsc::Sender<Outgoing>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(Request, Errors)>();
+        let (tx, rx) = mpsc::channel::<Outgoing>();
         std::thread::Builder::new()
             .name("telegraph-req".into())
             .spawn(move || {
-                while let Ok((req, errors)) = rx.recv() {
-                    let error = match telegraph_core::protocol::request(&req) {
-                        Ok(r) => r.error,
-                        Err(e) => Some(format!("{e:#}")),
+                while let Ok(out) = rx.recv() {
+                    let (ok, error) = match telegraph_core::protocol::request(&out.req) {
+                        Ok(r) => (r.ok, r.error),
+                        Err(e) => (false, Some(format!("{e:#}"))),
                     };
                     if let Some(e) = error {
-                        let _ = errors.send_blocking(e);
+                        let _ = out.errors.send_blocking(e);
+                    }
+                    if ok && let Some((desktop_entry, had_token)) = out.focus_fallback {
+                        std::thread::spawn(move || {
+                            crate::focus::maybe_focus_hypr(&desktop_entry, had_token);
+                        });
                     }
                 }
             })
@@ -49,11 +60,48 @@ fn sender() -> &'static mpsc::Sender<(Request, Errors)> {
     })
 }
 
+/// Asks the compositor for an `xdg_activation_v1` (or X11 startup) token
+/// for the surface that just received a user click or key press.
+pub fn activation_token(from: &impl IsA<gtk::Widget>) -> Option<String> {
+    from.display()
+        .app_launch_context()
+        .startup_notify_id(None::<&gtk::gio::AppInfo>, &[])
+        .map(|s| s.to_string())
+        .filter(|t| !t.is_empty())
+}
+
 /// Sends a request on the single FIFO worker thread off the GTK thread; its
 /// error, if any, goes to `errors` so a button that cannot work says why
 /// instead of doing nothing.
 pub fn send(errors: &Errors, req: Request) {
-    let _ = sender().send((req, errors.clone()));
+    let _ = sender().send(Outgoing {
+        req,
+        errors: errors.clone(),
+        focus_fallback: None,
+    });
+}
+
+/// Invokes a notification action with an optional activation token and, for
+/// default card clicks, an optional `desktop_entry` for the Hyprland focus
+/// fallback.
+pub fn invoke(
+    errors: &Errors,
+    id: u32,
+    action: String,
+    token: Option<String>,
+    focus_desktop_entry: Option<String>,
+) {
+    let token = token.filter(|t| !t.is_empty());
+    let had_token = token.is_some();
+    let focus_fallback = focus_desktop_entry
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(|d| (d, had_token));
+    let _ = sender().send(Outgoing {
+        req: Request::Invoke { id, action, token },
+        errors: errors.clone(),
+        focus_fallback,
+    });
 }
 
 /// The tooltip, and the name a screen reader reads instead of a glyph.
@@ -207,7 +255,10 @@ pub fn narrow(l: gtk::Label) -> gtk::Label {
 
 /// A row of buttons for the actions with labels; `None` when it has none
 /// or no longer listens for them.
-pub fn actions(n: &Note, errors: &Errors, after: impl Fn() + Clone + 'static) -> Option<gtk::Box> {
+pub fn actions(
+    n: &Note,
+    on_action: impl Fn(u32, String, Option<String>) + Clone + 'static,
+) -> Option<gtk::Box> {
     if !n.live || n.buttons().is_empty() {
         return None;
     }
@@ -217,16 +268,10 @@ pub fn actions(n: &Note, errors: &Errors, after: impl Fn() + Clone + 'static) ->
         let b = gtk::Button::with_label(&a.label);
         b.set_focus_on_click(false);
         b.set_hexpand(true);
-        let (errors, id, key, after) = (errors.clone(), n.id, a.key.clone(), after.clone());
-        b.connect_clicked(move |_| {
-            send(
-                &errors,
-                Request::Invoke {
-                    id,
-                    action: key.clone(),
-                },
-            );
-            after();
+        let (id, key, on_action) = (n.id, a.key.clone(), on_action.clone());
+        b.connect_clicked(move |btn| {
+            let token = activation_token(btn);
+            on_action(id, key.clone(), token);
         });
         row.append(&b);
     }
@@ -241,19 +286,6 @@ pub fn progress(n: &Note) -> Option<gtk::ProgressBar> {
     p.add_css_class("value");
     p.update_property(&[gtk::accessible::Property::Label(&format!("{v}%"))]);
     Some(p)
-}
-
-/// A click on the notification itself: its default action while its app
-/// listens, else it is dismissed.
-pub fn click(n: &Note) -> Request {
-    if n.live && n.has_default() {
-        Request::Invoke {
-            id: n.id,
-            action: "default".into(),
-        }
-    } else {
-        Request::Dismiss { id: n.id }
-    }
 }
 
 /// Screenshot mode: once `widget` has drawn, saves it to `out` as a PNG
