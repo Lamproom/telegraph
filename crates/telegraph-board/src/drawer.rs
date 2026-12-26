@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 use telegraph_core::config::Config;
-use telegraph_core::model::{Level, Note, Snapshot, State};
+use telegraph_core::model::{Level, Note, Shown, Snapshot, State};
 use telegraph_core::protocol::{Event, Request};
 
 pub enum Msg {
@@ -47,8 +47,10 @@ pub const APP_CSS: &str = include_str!("style.css");
 
 /// How far back the History view reaches.
 const HISTORY_DAYS: u64 = 30;
-/// Most rows the History view shows.
+/// Most rows the History view fetches.
 const HISTORY_ROWS: usize = 400;
+/// Rows materialized per History page before clicking "Load more".
+const HISTORY_PAGE: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -83,12 +85,24 @@ fn waiting(n: &Note) -> bool {
     n.is_waiting()
 }
 
-/// Every word of `query` is in its app, summary or body, any case.
-fn matches(n: &Note, query: &str) -> bool {
+/// Lowercase search terms parsed once per filter pass.
+fn query_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Every pre-lowercased word in `terms` is in its app, summary or body.
+fn matches_terms(n: &Note, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
     let hay = format!("{} {} {}", n.app_name(), n.summary, n.text()).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|w| hay.contains(&w.to_lowercase()))
+    terms.iter().all(|w| hay.contains(w.as_str()))
+}
+
+/// Every word of `query` is in its app, summary or body, any case.
+#[cfg(test)]
+fn matches(n: &Note, query: &str) -> bool {
+    matches_terms(n, &query_terms(query))
 }
 
 /// Groups pre-sorted notes by app, keeping first-seen app order.
@@ -106,10 +120,16 @@ fn groups_ordered<'a>(sorted: Vec<&'a Note>) -> Vec<(String, Vec<&'a Note>)> {
 
 /// Notes grouped by app, the app with the newest first, newest first in
 /// each.
-fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
-    let mut sorted: Vec<&Note> = notes.iter().collect();
+fn groups_refs<'a>(notes: &[&'a Note]) -> Vec<(String, Vec<&'a Note>)> {
+    let mut sorted: Vec<&'a Note> = notes.to_vec();
     sorted.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
     groups_ordered(sorted)
+}
+
+#[cfg(test)]
+fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
+    let refs: Vec<&Note> = notes.iter().collect();
+    groups_refs(&refs)
 }
 
 /// Groups notes by app for `view`.
@@ -119,11 +139,12 @@ fn groups(notes: &[Note]) -> Vec<(String, Vec<&Note>)> {
 ///   from catching its alerts.
 /// - `Waiting`: red before amber, newest first, grouped by app.
 /// - `History`: newest first, grouped by app.
-fn view_groups(view: View, notes: &[Note]) -> Vec<(String, Vec<&Note>, bool)> {
+fn view_groups_refs<'a>(view: View, notes: &[&'a Note]) -> Vec<(String, Vec<&'a Note>, bool)> {
     match view {
         View::Unread => {
-            let mut wait: Vec<&Note> = notes.iter().filter(|n| waiting(n)).collect();
-            let mut routine: Vec<&Note> = notes.iter().filter(|n| !waiting(n)).collect();
+            let mut wait: Vec<&'a Note> = notes.iter().copied().filter(|n| waiting(n)).collect();
+            let mut routine: Vec<&'a Note> =
+                notes.iter().copied().filter(|n| !waiting(n)).collect();
             wait.sort_by(|a, b| {
                 b.level()
                     .cmp(&a.level())
@@ -142,7 +163,7 @@ fn view_groups(view: View, notes: &[Note]) -> Vec<(String, Vec<&Note>, bool)> {
                 .collect()
         }
         View::Waiting => {
-            let mut wait: Vec<&Note> = notes.iter().collect();
+            let mut wait: Vec<&'a Note> = notes.to_vec();
             wait.sort_by(|a, b| {
                 b.level()
                     .cmp(&a.level())
@@ -154,11 +175,17 @@ fn view_groups(view: View, notes: &[Note]) -> Vec<(String, Vec<&Note>, bool)> {
                 .map(|(a, l)| (a, l, true))
                 .collect()
         }
-        View::History => groups(notes)
+        View::History => groups_refs(notes)
             .into_iter()
             .map(|(a, l)| (a, l, false))
             .collect(),
     }
+}
+
+#[cfg(test)]
+fn view_groups(view: View, notes: &[Note]) -> Vec<(String, Vec<&Note>, bool)> {
+    let refs: Vec<&Note> = notes.iter().collect();
+    view_groups_refs(view, &refs)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,7 +370,7 @@ impl ClearPlan {
 fn clear_plan(
     view: View,
     snap: &Snapshot,
-    shown: &[Note],
+    shown: &[&Note],
     app: Option<&str>,
     query: &str,
 ) -> Option<ClearPlan> {
@@ -394,7 +421,15 @@ fn clear_plan(
 
 struct Tile {
     id: u32,
+    missing_image: bool,
+    image: Option<String>,
     root: gtk::Box,
+}
+
+struct ChipButton {
+    app: Option<String>,
+    count: usize,
+    button: gtk::Button,
 }
 
 pub struct Board {
@@ -413,6 +448,7 @@ pub struct Board {
     search: gtk::SearchEntry,
     query: RefCell<String>,
     chips: gtk::FlowBox,
+    chip_buttons: RefCell<Vec<ChipButton>>,
     app: RefCell<Option<String>>,
     count: gtk::Label,
     dnd: gtk::Button,
@@ -423,6 +459,8 @@ pub struct Board {
 
     tiles: RefCell<Vec<Tile>>,
     selected: Cell<Option<u32>>,
+    /// Cached clear plan computed during the last render pass.
+    cached_clear_plan: RefCell<Option<ClearPlan>>,
     /// What the list was last drawn from, so a snapshot that changes
     /// nothing shown leaves it (and its scroll and hover) alone.
     rendered: RefCell<String>,
@@ -430,6 +468,7 @@ pub struct Board {
     history: RefCell<Vec<Note>>,
     history_key: RefCell<String>,
     history_wanted: RefCell<String>,
+    history_shown: Cell<usize>,
     again: RefCell<Again>,
     clear_gen: Cell<u64>,
     /// Drawing a screenshot: the history comes from the snapshot.
@@ -572,6 +611,7 @@ impl Board {
             search,
             query: RefCell::new(String::new()),
             chips,
+            chip_buttons: RefCell::new(vec![]),
             app: RefCell::new(None),
             count,
             dnd,
@@ -581,10 +621,12 @@ impl Board {
             panel,
             tiles: RefCell::new(vec![]),
             selected: Cell::new(None),
+            cached_clear_plan: RefCell::new(None),
             rendered: RefCell::new(String::new()),
             history: RefCell::new(vec![]),
             history_key: RefCell::new(String::new()),
             history_wanted: RefCell::new(String::new()),
+            history_shown: Cell::new(HISTORY_PAGE),
             again: RefCell::new(Again::default()),
             clear_gen: Cell::new(0),
             shooting: Cell::new(!layer),
@@ -604,6 +646,7 @@ impl Board {
         self.search.connect_search_changed(move |e| {
             if let Some(b) = w.upgrade() {
                 b.disarm_clear();
+                b.history_shown.set(HISTORY_PAGE);
                 *b.query.borrow_mut() = e.text().trim().to_string();
                 b.render();
             }
@@ -638,6 +681,27 @@ impl Board {
         keys::attach(self.drawer.window(), move |press| match w.upgrade() {
             Some(b) => b.key(press),
             None => glib::Propagation::Proceed,
+        });
+        let w = Rc::downgrade(self);
+        self.drawer.on_hidden(move || {
+            let Some(b) = w.upgrade() else { return };
+            if b.drawer.is_open() {
+                return;
+            }
+            widgets::clear(&b.list);
+            b.tiles.borrow_mut().clear();
+            while let Some(c) = b.chips.first_child() {
+                b.chips.remove(&c);
+            }
+            b.chip_buttons.borrow_mut().clear();
+            b.history.borrow_mut().clear();
+            b.history_key.borrow_mut().clear();
+            b.history_wanted.borrow_mut().clear();
+            b.history_shown.set(HISTORY_PAGE);
+            b.rendered.borrow_mut().clear();
+            *b.cached_clear_plan.borrow_mut() = None;
+            b.view.set(View::Unread);
+            b.tabs.select(View::Unread);
         });
     }
 
@@ -698,6 +762,7 @@ impl Board {
     fn event(self: &Rc<Self>, e: Event) {
         match e {
             Event::Snapshot { snapshot } => self.load(*snapshot),
+            Event::Popups { popups } => self.load_popups(popups),
             Event::Show { anchor } => self.show(anchor),
             Event::Toggle { anchor } => match self.drawer.toggle(true) {
                 ToggleAction::Hide => self.hide(),
@@ -730,18 +795,24 @@ impl Board {
         }
     }
 
+    /// Popup-only update: unread notifications and counters did not change.
+    pub fn load_popups(self: &Rc<Self>, popups: Vec<Shown>) {
+        if !self.online.replace(true) {
+            self.notice.set_offline(None);
+        }
+        self.popups.show(&popups);
+        if let Some(s) = self.snap.borrow_mut().as_mut() {
+            s.popups = popups;
+        }
+    }
+
     fn disarm_clear(&self) {
         self.clear_gen.set(self.clear_gen.get().wrapping_add(1));
         self.again.borrow_mut().reset();
     }
 
     fn current_clear_plan(&self) -> Option<ClearPlan> {
-        let snap = self.snap.borrow();
-        let s = snap.as_ref()?;
-        let shown = self.shown();
-        let app = self.app.borrow();
-        let query = self.query.borrow();
-        clear_plan(self.view.get(), s, &shown, app.as_deref(), &query)
+        self.cached_clear_plan.borrow().clone()
     }
 
     fn clear_clicked(self: &Rc<Self>) {
@@ -782,20 +853,19 @@ impl Board {
 
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
         let w = Rc::downgrade(self);
-        let opening = self.drawer.open(anchor, move |_| {
+        self.drawer.open(anchor, move |opening| {
             if let Some(b) = w.upgrade() {
+                if opening == Opening::Fresh {
+                    // A fresh open starts at the top.
+                    b.disarm_clear();
+                    b.selected.set(None);
+                    b.scroll.vadjustment().set_value(0.0);
+                    b.history_shown.set(HISTORY_PAGE);
+                    b.rendered.borrow_mut().clear();
+                }
                 b.render();
             }
         });
-        if opening == Opening::Fresh {
-            // A fresh open starts at the top, on Unread unless it is empty
-            // and something waits.
-            self.disarm_clear();
-            self.selected.set(None);
-            self.scroll.vadjustment().set_value(0.0);
-            self.rendered.borrow_mut().clear();
-            self.render();
-        }
     }
 
     fn hide(self: &Rc<Self>) {
@@ -809,44 +879,13 @@ impl Board {
         self.tabs.select(v);
         *self.app.borrow_mut() = None;
         self.selected.set(None);
+        self.history_shown.set(HISTORY_PAGE);
         self.scroll.vadjustment().set_value(0.0);
         self.render();
     }
 
     fn search_active(&self) -> bool {
         self.search.has_focus() || !self.search.text().is_empty()
-    }
-
-    /// The notes the current view shows before the app chip, newest first.
-    fn base(&self) -> Vec<Note> {
-        let snap = self.snap.borrow();
-        let query = self.query.borrow();
-        let notes: Vec<Note> = match self.view.get() {
-            View::Unread => snap.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
-            View::Waiting => snap
-                .as_ref()
-                .map(|s| s.notes.iter().filter(|n| waiting(n)).cloned().collect())
-                .unwrap_or_default(),
-            View::History => self.history.borrow().clone(),
-        };
-        notes
-            .into_iter()
-            .filter(|n| query.is_empty() || matches(n, &query))
-            .collect()
-    }
-
-    /// The notes on screen, in the order the list shows them.
-    fn shown(&self) -> Vec<Note> {
-        let app = self.app.borrow().clone();
-        let base: Vec<Note> = self
-            .base()
-            .into_iter()
-            .filter(|n| app.as_deref().is_none_or(|a| n.app_name() == a))
-            .collect();
-        view_groups(self.view.get(), &base)
-            .into_iter()
-            .flat_map(|(_, list, _)| list.into_iter().cloned())
-            .collect()
     }
 
     /// Asks for the history matching the search, when it is not what is
@@ -898,15 +937,16 @@ impl Board {
     }
 
     fn render(self: &Rc<Self>) {
-        let snap = self.snap.borrow().clone();
-        let Some(s) = snap else {
+        let view = self.view.get();
+        if view == View::History {
+            self.want_history();
+        }
+        let snap_guard = self.snap.borrow();
+        let Some(s) = snap_guard.as_ref() else {
             self.header.set_sub("waiting for the daemon");
             return;
         };
-        if self.view.get() == View::History {
-            self.want_history();
-        }
-        self.render_header(&s);
+        self.render_header(s);
 
         let waiting_n = s
             .waiting
@@ -928,12 +968,31 @@ impl Board {
             },
         );
 
-        self.render_chips();
-        let shown = self.shown();
-        let view = self.view.get();
-        let app = self.app.borrow().clone();
-        let query = self.query.borrow().clone();
-        let plan = clear_plan(view, &s, &shown, app.as_deref(), &query);
+        let query = self.query.borrow();
+        let terms = query_terms(&query);
+        let hist_guard = (view == View::History).then(|| self.history.borrow());
+        let source: &[Note] = match &hist_guard {
+            Some(h) => h.as_slice(),
+            None => s.notes.as_slice(),
+        };
+        let base: Vec<&Note> = source
+            .iter()
+            .filter(|n| (view != View::Waiting || waiting(n)) && matches_terms(n, &terms))
+            .collect();
+
+        self.render_chips(&base);
+        let app = self.app.borrow();
+        let filtered: Vec<&Note> = match app.as_deref() {
+            Some(a) => base.iter().copied().filter(|n| n.app_name() == a).collect(),
+            None => base.clone(),
+        };
+        let grouped = view_groups_refs(view, &filtered);
+        let shown: Vec<&Note> = grouped
+            .iter()
+            .flat_map(|(_, list, _)| list.iter().copied())
+            .collect();
+        let plan = clear_plan(view, s, &shown, app.as_deref(), &query);
+        *self.cached_clear_plan.borrow_mut() = plan.clone();
         self.clear.set_visible(view != View::History);
         if view != View::History {
             let armed_key = self
@@ -971,7 +1030,8 @@ impl Board {
             set_class(&self.clear, "clear-waiting", is_waiting && !armed);
             set_class(&self.clear, "danger", armed);
         }
-        let mut sig = format!("{:?}|{:?}|", self.view.get(), self.app.borrow());
+        let history_limit = (view == View::History).then(|| self.history_shown.get());
+        let mut sig = format!("{view:?}|{:?}|{history_limit:?}|", app.as_deref());
         for n in &shown {
             sig.push_str(&format!("{}:{}:{:?}:{},", n.id, n.updated, n.state, n.live));
         }
@@ -987,13 +1047,19 @@ impl Board {
             (n, 1) => format!("{n} notifications"),
             (n, a) => format!("{n} notifications from {a} apps"),
         });
-        if *self.rendered.borrow() != sig {
+        let image_appeared = self.tiles.borrow().iter().any(|t| {
+            t.missing_image
+                && t.image
+                    .as_deref()
+                    .is_some_and(|p| std::path::Path::new(p).is_file())
+        });
+        if image_appeared || *self.rendered.borrow() != sig {
             *self.rendered.borrow_mut() = sig;
-            self.build_list(&shown);
+            self.build_list(&grouped, shown.len(), history_limit, query.is_empty());
         }
-        // The selection stays on its notification, or the nearest one.
+        // The selection stays on its notification, or clears if no longer visible.
         if let Some(id) = self.selected.get()
-            && !shown.iter().any(|n| n.id == id)
+            && !self.tiles.borrow().iter().any(|t| t.id == id)
         {
             self.selected.set(None);
         }
@@ -1030,43 +1096,72 @@ impl Board {
         self.header.set_sub(&sub);
     }
 
-    /// A chip per app in the view, with its count, and All.
-    fn render_chips(self: &Rc<Self>) {
-        let base = self.base();
-        let mut apps: Vec<(String, usize)> = vec![];
-        for (app, list) in groups(&base) {
-            apps.push((app, list.len()));
-        }
-        let picked = self.app.borrow().clone();
-        if picked
-            .as_deref()
-            .is_some_and(|p| !apps.iter().any(|(a, _)| a == p))
+    /// A chip per app in the view, with its count, and All. Reuses existing
+    /// buttons when the `(app, count)` list has not changed.
+    fn render_chips(self: &Rc<Self>, base: &[&Note]) {
+        let apps: Vec<(String, usize)> = groups_refs(base)
+            .into_iter()
+            .map(|(app, list)| (app, list.len()))
+            .collect();
         {
-            *self.app.borrow_mut() = None;
+            let mut picked = self.app.borrow_mut();
+            if picked
+                .as_deref()
+                .is_some_and(|p| !apps.iter().any(|(a, _)| a == p))
+            {
+                *picked = None;
+            }
         }
         let picked = self.app.borrow().clone();
-        while let Some(c) = self.chips.first_child() {
-            self.chips.remove(&c);
-        }
         if apps.len() < 2 {
+            if !self.chip_buttons.borrow().is_empty() {
+                while let Some(c) = self.chips.first_child() {
+                    self.chips.remove(&c);
+                }
+                self.chip_buttons.borrow_mut().clear();
+            }
             self.chips.set_visible(false);
             return;
         }
+        let desired: Vec<(Option<String>, usize)> = std::iter::once((None, base.len()))
+            .chain(apps.into_iter().map(|(a, n)| (Some(a), n)))
+            .collect();
+        {
+            let existing = self.chip_buttons.borrow();
+            let same = existing.len() == desired.len()
+                && existing
+                    .iter()
+                    .zip(&desired)
+                    .all(|(c, (a, n))| &c.app == a && c.count == *n);
+            if same {
+                for c in existing.iter() {
+                    set_class(&c.button, "active", c.app == picked);
+                }
+                self.chips.set_visible(true);
+                return;
+            }
+        }
+        while let Some(c) = self.chips.first_child() {
+            self.chips.remove(&c);
+        }
+        let mut buttons = Vec::with_capacity(desired.len());
         self.chips.set_visible(true);
-        let all = std::iter::once((None, format!("All {}", base.len())));
-        let each = apps
-            .iter()
-            .map(|(a, n)| (Some(a.clone()), format!("{a} {n}")));
-        for (app, text) in all.chain(each) {
+        for (app, count) in desired {
+            let text = match &app {
+                None => format!("All {count}"),
+                Some(a) => format!("{a} {count}"),
+            };
             let b = gtk::Button::with_label(&text);
             b.add_css_class("chip");
             b.set_focus_on_click(false);
             set_class(&b, "active", app == picked);
             let w = Rc::downgrade(self);
+            let app_for_click = app.clone();
             b.connect_clicked(move |_| {
                 if let Some(d) = w.upgrade() {
                     d.disarm_clear();
-                    *d.app.borrow_mut() = app.clone();
+                    d.history_shown.set(HISTORY_PAGE);
+                    *d.app.borrow_mut() = app_for_click.clone();
                     d.selected.set(None);
                     d.render();
                 }
@@ -1077,14 +1172,26 @@ impl Board {
             child.set_focusable(false);
             child.set_child(Some(&b));
             self.chips.insert(&child, -1);
+            buttons.push(ChipButton {
+                app,
+                count,
+                button: b,
+            });
         }
+        *self.chip_buttons.borrow_mut() = buttons;
     }
 
-    fn build_list(self: &Rc<Self>, shown: &[Note]) {
+    fn build_list(
+        self: &Rc<Self>,
+        grouped: &[(String, Vec<&Note>, bool)],
+        total_shown: usize,
+        history_limit: Option<usize>,
+        query_empty: bool,
+    ) {
         widgets::clear(&self.list);
         self.tiles.borrow_mut().clear();
-        if shown.is_empty() {
-            let text = match (self.view.get(), self.query.borrow().is_empty()) {
+        if total_shown == 0 {
+            let text = match (self.view.get(), query_empty) {
                 (_, false) => "Nothing matches.",
                 (View::Unread, true) => "Nothing unread. New notifications land here.",
                 (View::Waiting, true) => "Nothing waits on you.",
@@ -1093,16 +1200,23 @@ impl Board {
             self.list.append(&widgets::empty(text));
             return;
         }
-        let history = self.view.get() == View::History;
+        let history = history_limit.is_some();
+        let limit = history_limit.unwrap_or(usize::MAX);
         let now = telegraph_core::now_ms();
-        for (app, notes, is_waiting_group) in view_groups(self.view.get(), shown) {
+        let mut built = 0usize;
+        for (app, notes, is_waiting_group) in grouped {
+            if built >= limit {
+                break;
+            }
+            let take = notes.len().min(limit - built);
+            let slice = &notes[..take];
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             head.add_css_class("group");
             let name = label(&app.to_uppercase(), &["section"]);
             name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             head.append(&name);
-            let open: Vec<u32> = notes
+            let open: Vec<u32> = slice
                 .iter()
                 .filter(|n| n.state == State::Unread)
                 .map(|n| n.id)
@@ -1122,18 +1236,39 @@ impl Board {
                 head.append(&b);
             }
             self.list.append(&head);
-            for n in notes {
-                let tile = self.tile(n, now, history);
+            for n in slice {
+                let (tile, missing_image) = self.tile(n, now, history);
                 self.list.append(&tile);
                 self.tiles.borrow_mut().push(Tile {
                     id: n.id,
+                    missing_image,
+                    image: missing_image.then(|| n.image.clone()).flatten(),
                     root: tile,
                 });
+                built += 1;
             }
+        }
+        let remaining = total_shown.saturating_sub(built);
+        if history && remaining > 0 {
+            let more = gtk::Button::with_label(&format!("Load more ({remaining} left)"));
+            more.add_css_class("chip");
+            more.set_focus_on_click(false);
+            more.set_halign(gtk::Align::Center);
+            more.set_margin_top(6);
+            let w = Rc::downgrade(self);
+            more.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.history_shown
+                        .set(b.history_shown.get().saturating_add(HISTORY_PAGE));
+                    b.rendered.borrow_mut().clear();
+                    b.render();
+                }
+            });
+            self.list.append(&more);
         }
     }
 
-    fn tile(self: &Rc<Self>, n: &Note, now: u64, history: bool) -> gtk::Box {
+    fn tile(self: &Rc<Self>, n: &Note, now: u64, history: bool) -> (gtk::Box, bool) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.add_css_class("tile");
         root.add_css_class("note");
@@ -1144,7 +1279,8 @@ impl Board {
             root.add_css_class("read");
         }
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        top.append(&card::picture(n, 28));
+        let (pic, missing_image) = card::picture_checked(n, 28);
+        top.append(&pic);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1206,7 +1342,7 @@ impl Board {
             });
             root.add_controller(click);
         }
-        root
+        (root, missing_image)
     }
 
     fn mark_selected(&self) {
@@ -1244,11 +1380,18 @@ impl Board {
     }
 
     fn selected_note(&self) -> Option<Note> {
-        let shown = self.shown();
-        match self.selected.get() {
-            Some(id) => shown.into_iter().find(|n| n.id == id),
-            // With nothing picked, Enter takes the first.
-            None => shown.into_iter().next(),
+        let id = match self.selected.get() {
+            Some(id) => id,
+            // With nothing picked, Enter takes the first visible tile.
+            None => self.tiles.borrow().first()?.id,
+        };
+        match self.view.get() {
+            View::History => self.history.borrow().iter().find(|n| n.id == id).cloned(),
+            View::Unread | View::Waiting => self
+                .snap
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.notes.iter().find(|n| n.id == id).cloned()),
         }
     }
 
@@ -1525,7 +1668,8 @@ mod tests {
             notes: mixed.clone(),
             ..Default::default()
         };
-        let p = clear_plan(View::Unread, &snap, &mixed, None, "").unwrap();
+        let mixed_refs: Vec<&Note> = mixed.iter().collect();
+        let p = clear_plan(View::Unread, &snap, &mixed_refs, None, "").unwrap();
         assert_eq!(
             p,
             ClearPlan::AllRoutine {
@@ -1537,17 +1681,18 @@ mod tests {
         assert_eq!(p.button_label(false), "Clear routine (2)");
         assert_eq!(p.request(), Request::ClearRoutine);
 
-        let pw = clear_plan(View::Waiting, &snap, &mixed[..2], None, "").unwrap();
+        let pw = clear_plan(View::Waiting, &snap, &mixed_refs[..2], None, "").unwrap();
         assert_eq!(pw, ClearPlan::AllWaiting { count: 2 });
         assert!(pw.needs_confirm());
         assert_eq!(pw.button_label(false), "Clear waiting (2)");
         assert_eq!(pw.button_label(true), "Confirm clear (2)?");
         assert_eq!(pw.request(), Request::ClearWaiting);
 
-        assert!(clear_plan(View::History, &snap, &mixed, None, "").is_none());
+        assert!(clear_plan(View::History, &snap, &mixed_refs, None, "").is_none());
 
         // Only waiting left on Unread -> switches to Clear waiting.
         let wait_only = mixed[..2].to_vec();
+        let wait_refs: Vec<&Note> = wait_only.iter().collect();
         let snap_wait = Snapshot {
             unread: 2,
             needs_you: 1,
@@ -1555,17 +1700,18 @@ mod tests {
             notes: wait_only.clone(),
             ..Default::default()
         };
-        let p = clear_plan(View::Unread, &snap_wait, &wait_only, None, "").unwrap();
+        let p = clear_plan(View::Unread, &snap_wait, &wait_refs, None, "").unwrap();
         assert_eq!(p, ClearPlan::AllWaiting { count: 2 });
 
         // Only routine left on Unread.
         let rout_only = mixed[2..].to_vec();
+        let rout_refs: Vec<&Note> = rout_only.iter().collect();
         let snap_rout = Snapshot {
             unread: 2,
             notes: rout_only.clone(),
             ..Default::default()
         };
-        let p = clear_plan(View::Unread, &snap_rout, &rout_only, None, "").unwrap();
+        let p = clear_plan(View::Unread, &snap_rout, &rout_refs, None, "").unwrap();
         assert_eq!(
             p,
             ClearPlan::AllRoutine {
@@ -1578,7 +1724,7 @@ mod tests {
         assert!(clear_plan(View::Unread, &Snapshot::default(), &[], None, "").is_none());
 
         // Filtered by mixed app ("chat" has 1 waiting + 1 routine).
-        let chat = vec![mixed[1].clone(), mixed[2].clone()];
+        let chat = [&mixed[1], &mixed[2]];
         let p = clear_plan(View::Unread, &snap, &chat, Some("chat"), "").unwrap();
         assert_eq!(
             p,
@@ -1592,13 +1738,13 @@ mod tests {
         assert_eq!(p.request(), Request::DismissMany { ids: vec![3] });
 
         // Filtered by routine-only app ("mail").
-        let mail = vec![mixed[3].clone()];
+        let mail = [&mixed[3]];
         let p = clear_plan(View::Unread, &snap, &mail, Some("mail"), "").unwrap();
         assert_eq!(p.button_label(false), "Clear shown (1)");
         assert!(!p.needs_confirm());
 
         // Filtered by waiting-only app ("pager").
-        let pager = vec![mixed[0].clone()];
+        let pager = [&mixed[0]];
         let p = clear_plan(View::Unread, &snap, &pager, Some("pager"), "").unwrap();
         assert_eq!(
             p,

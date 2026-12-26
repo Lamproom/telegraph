@@ -3,7 +3,7 @@
 //! {...}}`, `{"event":"show",...}`).
 
 use crate::Anchor;
-use crate::model::Snapshot;
+use crate::model::{Shown, Snapshot};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -169,6 +169,10 @@ pub enum Event {
     Snapshot {
         snapshot: Box<Snapshot>,
     },
+    /// Popup-only update: unread notifications and counters did not change.
+    Popups {
+        popups: Vec<Shown>,
+    },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
@@ -286,5 +290,35 @@ mod tests {
             serde_json::to_string(&Reply::ok()).unwrap(),
             r#"{"ok":true}"#
         );
+        let pop = Event::Popups {
+            popups: vec![Shown {
+                note: crate::model::Note {
+                    id: 7,
+                    app: "chat".into(),
+                    summary: "ping".into(),
+                    body: String::new(),
+                    icon: None,
+                    image: None,
+                    actions: vec![],
+                    urgency: crate::model::Urgency::Normal,
+                    category: None,
+                    desktop_entry: None,
+                    timeout: -1,
+                    resident: false,
+                    transient: true,
+                    progress: None,
+                    at: 100,
+                    updated: 100,
+                    state: crate::model::State::Unread,
+                    live: true,
+                },
+                until: Some(5100),
+                held: false,
+            }],
+        };
+        let wire = serde_json::to_string(&pop).unwrap();
+        assert!(wire.starts_with(r#"{"event":"popups","#), "{wire}");
+        let back: Event = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, pop);
     }
 }

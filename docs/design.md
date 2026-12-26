@@ -147,13 +147,15 @@ none. The daemon answers once it has told the board; notifications keep
 their clocks meanwhile.
 
 A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
-`{"event":"snapshot","snapshot":{...}}` on every change, `show`, `toggle`,
-`hide`, `hide_for_capture {ms}` and `quit`. A snapshot has `dnd`, `level`, `unread`, `needs_you`
-(critical count), `waiting` (critical and waiting count), `popups` (top
-first) and the newest 200 open notifications sorted with waiting and
-critical ones first (`red` before `amber`, then newest). The drawer reads
-anything older and the History tab from the database itself, read-only, off
-the main thread.
+`{"event":"snapshot","snapshot":{...}}` when unread notifications,
+counters or do not disturb change, `{"event":"popups","popups":[...]}`
+for popup-only updates (timeouts, transient OSDs, resident actions),
+`show`, `toggle`, `hide`, `hide_for_capture {ms}` and `quit`. A snapshot
+has `dnd`, `level`, `unread`, `needs_you` (critical count), `waiting`
+(critical and waiting count), `popups` (top first) and the newest 200
+open notifications sorted with waiting and critical ones first (`red`
+before `amber`, then newest). The drawer reads anything older and the
+History tab from the database itself, read-only, off the main thread.
 
 A `ping` reply carries `stale: true` when the daemon's binary was replaced
 by an upgrade; the CLI then restarts it.

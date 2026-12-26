@@ -59,8 +59,18 @@ pub fn main() -> glib::ExitCode {
             return;
         }
         // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one.
-        let drawers = boot::join_drawers("telegraph", &tx, || Msg::OtherDrawerOpened);
+        // opening closes this one. Skip waking the main loop while hidden.
+        let drawers = boot::join_drawers_when("telegraph", board.drawer.open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
+        {
+            let popups = std::rc::Rc::downgrade(&board.popups);
+            board
+                .drawer
+                .enable_idle_exit(app, std::time::Duration::from_secs(600), move || {
+                    popups.upgrade().is_none_or(|p| !p.has_popups())
+                });
+        }
         boot::on_terminate({
             let (drawer, popups, app) = (board.drawer.clone(), board.popups.clone(), app.clone());
             move || {

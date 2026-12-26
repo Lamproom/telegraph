@@ -110,6 +110,8 @@ pub struct Desk {
     /// On screen, top first.
     popups: Vec<Popup>,
     dnd: bool,
+    /// Bumped whenever unread notes, counters, or DND change.
+    notes_rev: u64,
 }
 
 impl Desk {
@@ -131,7 +133,33 @@ impl Desk {
             open,
             popups: vec![],
             dnd,
+            notes_rev: 0,
         }
+    }
+
+    pub fn notes_rev(&self) -> u64 {
+        self.notes_rev
+    }
+
+    pub fn has_popups(&self) -> bool {
+        !self.popups.is_empty()
+    }
+
+    pub fn has_image(&self, path: &str) -> bool {
+        self.open.values().any(|n| n.image.as_deref() == Some(path))
+    }
+
+    pub fn popups(&self) -> Vec<Shown> {
+        self.popups
+            .iter()
+            .filter_map(|p| {
+                Some(Shown {
+                    note: self.open.get(&p.id)?.clone(),
+                    until: p.until,
+                    held: p.held.is_some(),
+                })
+            })
+            .collect()
     }
 
     pub fn set_timing(&mut self, timing: Timing) {
@@ -161,6 +189,10 @@ impl Desk {
         let mut fx = vec![];
         let h = &inc.hints;
         let urgency = h.urgency.map(Urgency::from_byte).unwrap_or_default();
+        let old_unread = (inc.replaces != 0)
+            .then(|| self.open.get(&inc.replaces))
+            .flatten()
+            .is_some_and(|n| !n.transient);
         let replacing = (inc.replaces != 0)
             .then(|| self.open.get(&inc.replaces))
             .flatten()
@@ -203,6 +235,9 @@ impl Desk {
         }
         let pops = self.may_pop(&note);
         let transient = note.transient;
+        if !transient || old_unread {
+            self.notes_rev = self.notes_rev.wrapping_add(1);
+        }
         self.open.insert(id, note);
         if pops {
             self.pop(id, now, &mut fx);
@@ -279,6 +314,7 @@ impl Desk {
             fx.push(Effect::Closed { id, reason });
         }
         if !n.transient {
+            self.notes_rev = self.notes_rev.wrapping_add(1);
             fx.push(Effect::Store {
                 note: Box::new(n),
                 hints: None,
@@ -459,6 +495,7 @@ impl Desk {
         if old.is_empty() {
             vec![]
         } else {
+            self.notes_rev = self.notes_rev.wrapping_add(1);
             vec![Effect::Changed]
         }
     }
@@ -468,6 +505,7 @@ impl Desk {
             return vec![];
         }
         self.dnd = on;
+        self.notes_rev = self.notes_rev.wrapping_add(1);
         let mut fx = vec![Effect::Dnd(on)];
         if on {
             let off: Vec<u32> = self
@@ -509,17 +547,7 @@ impl Desk {
             unread: notes.len() as u32,
             needs_you: notes.iter().filter(|n| n.level() == Level::Red).count() as u32,
             waiting: notes.iter().filter(|n| n.is_waiting()).count() as u32,
-            popups: self
-                .popups
-                .iter()
-                .filter_map(|p| {
-                    Some(Shown {
-                        note: self.open.get(&p.id)?.clone(),
-                        until: p.until,
-                        held: p.held.is_some(),
-                    })
-                })
-                .collect(),
+            popups: self.popups(),
             notes: notes
                 .into_iter()
                 .take(crate::model::SNAPSHOT_NOTES)
@@ -961,6 +989,38 @@ mod tests {
         };
         let (id, _) = d.notify(with(inc("p"), |i| i.hints = h), T0);
         assert_eq!(d.note(id).unwrap().image.as_deref(), Some("/c/x.png"));
+    }
+
+    #[test]
+    fn notes_rev_tracks_unread_and_dnd_only() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        let r0 = d.notes_rev();
+        let (id, _) = d.notify(inc("unread"), T0);
+        let r1 = d.notes_rev();
+        assert_ne!(r1, r0);
+        // Popup timeout leaves unread notes unchanged.
+        d.tick(T0 + 10_000);
+        assert_eq!(d.notes_rev(), r1);
+        // Transient popup and its expiry leave unread notes unchanged.
+        d.notify(with(inc("osd"), |i| i.hints.transient = true), T0 + 11_000);
+        assert_eq!(d.notes_rev(), r1);
+        d.tick(T0 + 21_000);
+        assert_eq!(d.notes_rev(), r1);
+        // Replacing an unread note with a transient one removes the unread note.
+        d.notify(
+            with(inc("swap"), |i| {
+                i.replaces = id;
+                i.hints.transient = true;
+            }),
+            T0 + 22_000,
+        );
+        let r2 = d.notes_rev();
+        assert_ne!(r2, r1);
+        d.tick(T0 + 32_000);
+        assert_eq!(d.notes_rev(), r2);
+        // DND bumps notes_rev.
+        d.set_dnd(true, T0 + 33_000);
+        assert_ne!(d.notes_rev(), r2);
     }
 
     /// Random sequences of everything that can happen to popups: after each

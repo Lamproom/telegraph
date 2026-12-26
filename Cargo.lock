@@ -45,8 +45,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.7.1"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.1#3091302118c959c998f1eac5ea52f66b6f48efc4"
+version = "0.8.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.8.0#506e7e287c14120a561c941ae66a3c97b90834cf"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1060,7 +1060,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "telegraph"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "telegraph-board"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "telegraph-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bar-anchor",

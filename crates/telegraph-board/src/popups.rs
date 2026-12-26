@@ -23,6 +23,8 @@ struct Card {
     id: u32,
     /// What it was built from, to tell whether a replace changed it.
     built: Note,
+    /// `built.image` was absent on disk when the card was built.
+    missing_image: bool,
     root: gtk::Box,
 }
 
@@ -75,6 +77,10 @@ impl Popups {
         &self.window
     }
 
+    pub fn has_popups(&self) -> bool {
+        !self.cards.borrow().is_empty()
+    }
+
     pub fn set_config(&self, cfg: &Config) {
         if self.window.is_layer_window() {
             self.window.set_margin(Edge::Top, cfg.popups.margin_top);
@@ -119,24 +125,35 @@ impl Popups {
         for p in popups {
             let at = cards.iter().position(|c| c.id == p.note.id);
             let root = match at {
-                Some(i) if cards[i].built == p.note => cards[i].root.clone(),
+                Some(i)
+                    if cards[i].built == p.note
+                        && !(cards[i].missing_image
+                            && p.note
+                                .image
+                                .as_deref()
+                                .is_some_and(|s| std::path::Path::new(s).is_file())) =>
+                {
+                    cards[i].root.clone()
+                }
                 Some(i) => {
-                    let fresh = self.card(&p.note);
+                    let (fresh, missing_image) = self.card(&p.note);
                     self.list.insert_child_after(&fresh, Some(&cards[i].root));
                     self.list.remove(&cards[i].root);
                     cards[i] = Card {
                         id: p.note.id,
                         built: p.note.clone(),
+                        missing_image,
                         root: fresh.clone(),
                     };
                     fresh
                 }
                 None => {
-                    let fresh = self.card(&p.note);
+                    let (fresh, missing_image) = self.card(&p.note);
                     self.list.append(&fresh);
                     cards.push(Card {
                         id: p.note.id,
                         built: p.note.clone(),
+                        missing_image,
                         root: fresh.clone(),
                     });
                     fresh
@@ -187,7 +204,7 @@ impl Popups {
         self.window.set_visible(false);
     }
 
-    fn card(&self, n: &Note) -> gtk::Box {
+    fn card(&self, n: &Note) -> (gtk::Box, bool) {
         let cfg = self.cfg.borrow();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
         root.add_css_class("popup");
@@ -204,7 +221,8 @@ impl Popups {
         ))]);
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        top.append(&card::picture(n, cfg.popups.icon_size));
+        let (pic, missing_image) = card::picture_checked(n, cfg.popups.icon_size);
+        top.append(&pic);
         let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -276,7 +294,7 @@ impl Popups {
         }
         root.add_controller(motion);
         root.set_cursor_from_name(Some("pointer"));
-        root
+        (root, missing_image)
     }
 
     /// Screenshot mode: saves the popups to `out` once drawn, then quits.

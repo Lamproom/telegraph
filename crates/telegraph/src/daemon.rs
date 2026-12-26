@@ -7,17 +7,19 @@
 //!   the signal thread (in order), redraws to the subscribers.
 //! - The clock thread sleeps until the next popup is due and ticks the desk.
 //! - The drawer process (`telegraph-board`) draws the popups and the
-//!   drawer. It is started with the daemon and again when it is needed and
-//!   gone.
+//!   drawer. It is started on the first popup or drawer open, and again
+//!   when it is needed and gone.
 
 use crate::dbus::{self, Signal};
 use anyhow::{Context, Result, anyhow};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use telegraph_core::config::Config;
 use telegraph_core::desk::{Desk, Effect, Timing};
+use telegraph_core::image::{self, ImageCache, Pixels, Reserve};
 use telegraph_core::model::{Incoming, Note};
 use telegraph_core::protocol::{Event, Reply, Request, Session, SubKind};
 use telegraph_core::store::Store;
@@ -35,7 +37,21 @@ pub struct State {
     /// The session the last click came from, to start the drawer in.
     session: Option<Session>,
     last_bar: String,
+    last_notes_rev: Option<u64>,
     next_sub: u64,
+}
+
+/// Bounded queue of pending `image-data` PNG writes.
+const IMAGE_QUEUE: usize = 32;
+
+enum ImageOp {
+    Ensure {
+        hash: u64,
+        bytes: usize,
+        dir: PathBuf,
+        path: PathBuf,
+        px: Pixels,
+    },
 }
 
 pub struct Daemon {
@@ -44,6 +60,8 @@ pub struct Daemon {
     cv: Condvar,
     signals: mpsc::Sender<Signal>,
     store: mpsc::Sender<StoreOp>,
+    image_cache: Arc<Mutex<ImageCache>>,
+    images: mpsc::SyncSender<ImageOp>,
     /// Starts `telegraph-board`; off in tests (`TELEGRAPH_NO_BOARD=1`).
     board: bool,
 }
@@ -58,6 +76,7 @@ impl Daemon {
 
 enum StoreOp {
     Put(Box<Note>, Option<serde_json::Value>),
+    SaveDnd(bool),
     Prune(u64),
 }
 
@@ -107,8 +126,9 @@ fn event_line(e: &Event) -> String {
 }
 
 /// Hands the desk's effects on. Call it with the lock held, so effects go
-/// out in the order they happened.
-fn apply(d: &Shared, st: &mut State, fx: Vec<Effect>) {
+/// out in the order they happened. Returns a board launch to run after the
+/// lock is dropped.
+fn apply(d: &Shared, st: &mut State, fx: Vec<Effect>) -> Option<Option<Session>> {
     let mut changed = false;
     for e in fx {
         match e {
@@ -126,49 +146,163 @@ fn apply(d: &Shared, st: &mut State, fx: Vec<Effect>) {
             }
             Effect::Dnd(on) => {
                 let _ = d.signals.send(Signal::Dnd(on));
-                save_dnd(on);
+                let _ = d.store.send(StoreOp::SaveDnd(on));
             }
             Effect::Changed => changed = true,
         }
     }
-    if changed {
-        refresh(d, st);
-    }
+    let launch = if changed { refresh(d, st, false) } else { None };
     d.cv.notify_all();
+    launch
 }
 
-/// Sends the bar its line (when it changed) and the drawer a snapshot.
-fn refresh(d: &Shared, st: &mut State) {
-    let snap = st.desk.snapshot();
-    let line =
-        serde_json::to_string(&telegraph_core::bar::line(&snap, &st.cfg.bar)).unwrap_or_default();
-    if line != st.last_bar {
-        broadcast(&mut st.bars, &line);
-        st.last_bar = line;
+/// Sends the bar its line (when unread notes changed) and the drawer either
+/// a full snapshot or a popup-only update. Returns a board launch to run
+/// after dropping the lock.
+fn refresh(d: &Shared, st: &mut State, force_snapshot: bool) -> Option<Option<Session>> {
+    let rev = st.desk.notes_rev();
+    let rev_changed = st.last_notes_rev != Some(rev);
+    let popups = st.desk.has_popups();
+    let boards_need_launch = if rev_changed || force_snapshot {
+        st.last_notes_rev = Some(rev);
+        let snap = st.desk.snapshot();
+        if rev_changed {
+            let line = serde_json::to_string(&telegraph_core::bar::line(&snap, &st.cfg.bar))
+                .unwrap_or_default();
+            if line != st.last_bar {
+                broadcast(&mut st.bars, &line);
+                st.last_bar = line;
+            }
+        }
+        broadcast(
+            &mut st.boards,
+            &event_line(&Event::Snapshot {
+                snapshot: Box::new(snap),
+            }),
+        ) == 0
+            && popups
+    } else {
+        let shown = st.desk.popups();
+        broadcast(
+            &mut st.boards,
+            &event_line(&Event::Popups { popups: shown }),
+        ) == 0
+            && popups
+    };
+    if boards_need_launch {
+        take_board_launch(d, st, false)
+    } else {
+        None
     }
-    let popups = !snap.popups.is_empty();
-    let n = broadcast(
-        &mut st.boards,
-        &event_line(&Event::Snapshot {
-            snapshot: Box::new(snap),
-        }),
-    );
-    if n == 0 && popups {
-        start_board(d, st);
+}
+
+/// Validates and hashes `px` without allocating; on a fresh cache hit or
+/// already in-flight hash skips disk I/O and the worker queue completely,
+/// otherwise reserves its byte budget and queues PNG encoding or an mtime
+/// touch off the bus runtime.
+pub fn queue_image(d: &Shared, dir: &Path, px: Pixels) -> Result<PathBuf> {
+    let hash = px.validated_hash()?;
+    let path = image::image_path(dir, hash);
+    let bytes = px.data.len();
+    let reserve = d
+        .image_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_reserve(hash, bytes, Instant::now());
+    match reserve {
+        Reserve::Skip => return Ok(path),
+        Reserve::Full => return Err(anyhow!("image queue full")),
+        Reserve::Enqueue => {}
+    }
+    match d.images.try_send(ImageOp::Ensure {
+        hash,
+        bytes,
+        dir: dir.to_path_buf(),
+        path: path.clone(),
+        px,
+    }) {
+        Ok(()) => Ok(path),
+        Err(err) => {
+            d.image_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(hash, bytes, false, Instant::now());
+            match err {
+                mpsc::TrySendError::Full(_) => Err(anyhow!("image queue full")),
+                mpsc::TrySendError::Disconnected(_) => Err(anyhow!("image worker stopped")),
+            }
+        }
+    }
+}
+
+fn image_ready(d: &Shared, path: &Path) {
+    let target = path.to_string_lossy();
+    let launch = {
+        let mut st = d.lock();
+        if st.desk.has_image(&target) {
+            refresh(d, &mut st, true)
+        } else {
+            None
+        }
+    };
+    if let Some(session) = launch {
+        spawn_board(session);
+    }
+}
+
+fn image_thread(d: Shared, rx: mpsc::Receiver<ImageOp>) {
+    for op in rx {
+        match op {
+            ImageOp::Ensure {
+                hash,
+                bytes,
+                dir,
+                path,
+                px,
+            } => match image::write_if_missing(&dir, &path, &px) {
+                Ok(wrote) => {
+                    d.image_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish(hash, bytes, true, Instant::now());
+                    if wrote {
+                        image_ready(&d, &path);
+                    }
+                }
+                Err(e) => {
+                    d.image_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish(hash, bytes, false, Instant::now());
+                    eprintln!("telegraph: image {}: {e:#}", path.display());
+                }
+            },
+        }
     }
 }
 
 pub fn notify(d: &Shared, inc: Incoming) -> u32 {
-    let mut st = d.lock();
-    let (id, fx) = st.desk.notify(inc, now_ms());
-    apply(d, &mut st, fx);
+    let (id, launch) = {
+        let mut st = d.lock();
+        let (id, fx) = st.desk.notify(inc, now_ms());
+        let launch = apply(d, &mut st, fx);
+        (id, launch)
+    };
+    if let Some(session) = launch {
+        spawn_board(session);
+    }
     id
 }
 
 pub fn close(d: &Shared, id: u32) {
-    let mut st = d.lock();
-    let fx = st.desk.close(id, now_ms());
-    apply(d, &mut st, fx);
+    let launch = {
+        let mut st = d.lock();
+        let fx = st.desk.close(id, now_ms());
+        apply(d, &mut st, fx)
+    };
+    if let Some(session) = launch {
+        spawn_board(session);
+    }
 }
 
 fn load_dnd() -> bool {
@@ -191,17 +325,24 @@ fn save_dnd(on: bool) {
     }
 }
 
-/// Starts `telegraph-board`, preferring the one installed next to
-/// `telegraph`, at most every 5 seconds.
-fn start_board(d: &Shared, st: &mut State) {
+/// Marks a board launch attempt under lock and returns the session to launch
+/// in, or `None` when disabled or throttled.
+fn take_board_launch(d: &Shared, st: &mut State, force: bool) -> Option<Option<Session>> {
     if !d.board
-        || st
-            .board_started
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        || (!force
+            && st
+                .board_started
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
     {
-        return;
+        return None;
     }
     st.board_started = Some(Instant::now());
+    Some(st.session.clone())
+}
+
+/// Starts `telegraph-board`, preferring the one installed next to
+/// `telegraph`. Call outside `d.lock()`.
+fn spawn_board(session: Option<Session>) {
     let local = paths::exe()
         .as_ref()
         .and_then(|e| e.parent())
@@ -212,7 +353,7 @@ fn start_board(d: &Shared, st: &mut State) {
         .unwrap_or_else(|| "telegraph-board".into());
     let mut cmd = std::process::Command::new(&bin);
     cmd.stdin(std::process::Stdio::null());
-    for (var, value) in st.session.as_ref().map(Session::vars).into_iter().flatten() {
+    for (var, value) in session.as_ref().map(Session::vars).into_iter().flatten() {
         match value {
             Some(v) => cmd.env(var, v),
             None => cmd.env_remove(var),
@@ -240,26 +381,30 @@ fn start_board(d: &Shared, st: &mut State) {
     }
 }
 
-/// Delivers a show or toggle to the drawer, starting it when none is
+/// Delivers a show or toggle to the drawer, reserving a launch when none is
 /// connected.
-fn to_board(d: &Shared, st: &mut State, ev: Event, session: Option<Session>) {
+fn to_board(
+    d: &Shared,
+    st: &mut State,
+    ev: Event,
+    session: Option<Session>,
+) -> Option<Option<Session>> {
     if session.is_some() {
         st.session = session;
     }
     if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
-        return;
+        return None;
     }
     let show = match ev {
         Event::Toggle { anchor } | Event::Show { anchor } => Event::Show { anchor },
         other => other,
     };
     if matches!(show, Event::Hide) {
-        return;
+        return None;
     }
     st.pending = Some(show);
     // A click is worth starting it now, however recent the last try.
-    st.board_started = None;
-    start_board(d, st);
+    take_board_launch(d, st, true)
 }
 
 fn subscribe(d: &Shared, kind: SubKind, w: Stream) -> Option<u64> {
@@ -290,16 +435,25 @@ fn subscribe(d: &Shared, kind: SubKind, w: Stream) -> Option<u64> {
 /// A subscriber's connection ended. A drawer that goes takes the pointer
 /// with it: popups it held run again, and it comes back when needed.
 fn unsubscribe(d: &Shared, id: u64) {
-    let mut st = d.lock();
-    st.bars.retain(|s| s.id != id);
-    let had = st.boards.len();
-    st.boards.retain(|s| s.id != id);
-    if st.boards.len() < had && st.boards.is_empty() {
-        st.desk.release_all(now_ms());
-        if !st.desk.snapshot().popups.is_empty() {
-            start_board(d, &mut st);
+    let launch = {
+        let mut st = d.lock();
+        st.bars.retain(|s| s.id != id);
+        let had = st.boards.len();
+        st.boards.retain(|s| s.id != id);
+        if st.boards.len() < had && st.boards.is_empty() {
+            st.desk.release_all(now_ms());
+            d.cv.notify_all();
+            if st.desk.has_popups() {
+                take_board_launch(d, &mut st, false)
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        d.cv.notify_all();
+    };
+    if let Some(session) = launch {
+        spawn_board(session);
     }
 }
 
@@ -358,13 +512,23 @@ fn handle(d: Shared, stream: Stream) {
                 return;
             }
             Request::Toggle { anchor, session } => {
-                let mut st = d.lock();
-                to_board(&d, &mut st, Event::Toggle { anchor }, session);
+                let launch = {
+                    let mut st = d.lock();
+                    to_board(&d, &mut st, Event::Toggle { anchor }, session)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::Show { anchor, session } => {
-                let mut st = d.lock();
-                to_board(&d, &mut st, Event::Show { anchor }, session);
+                let launch = {
+                    let mut st = d.lock();
+                    to_board(&d, &mut st, Event::Show { anchor }, session)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::Hide => {
@@ -382,26 +546,39 @@ fn handle(d: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::Dismiss { id } => {
-                let mut st = d.lock();
-                let fx = st.desk.dismiss(id, now_ms());
-                apply(&d, &mut st, fx);
+                let launch = {
+                    let mut st = d.lock();
+                    let fx = st.desk.dismiss(id, now_ms());
+                    apply(&d, &mut st, fx)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::DismissMany { ids } => {
-                let mut st = d.lock();
-                let fx = st.desk.dismiss_many(&ids, now_ms());
-                apply(&d, &mut st, fx);
+                let launch = {
+                    let mut st = d.lock();
+                    let fx = st.desk.dismiss_many(&ids, now_ms());
+                    apply(&d, &mut st, fx)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::Invoke { id, action } => {
-                let mut st = d.lock();
-                match st.desk.invoke(id, &action, now_ms()) {
-                    Ok(fx) => {
-                        apply(&d, &mut st, fx);
-                        Reply::ok()
+                let (reply, launch) = {
+                    let mut st = d.lock();
+                    match st.desk.invoke(id, &action, now_ms()) {
+                        Ok(fx) => (Reply::ok(), apply(&d, &mut st, fx)),
+                        Err(e) => (Reply::err(e), None),
                     }
-                    Err(e) => Reply::err(e),
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
                 }
+                reply
             }
             Request::Hover { id, on } => {
                 let mut st = d.lock();
@@ -410,28 +587,48 @@ fn handle(d: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::ClearAll => {
-                let mut st = d.lock();
-                let fx = st.desk.clear_all(now_ms());
-                apply(&d, &mut st, fx);
+                let launch = {
+                    let mut st = d.lock();
+                    let fx = st.desk.clear_all(now_ms());
+                    apply(&d, &mut st, fx)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::ClearRoutine => {
-                let mut st = d.lock();
-                let fx = st.desk.clear_routine(now_ms());
-                apply(&d, &mut st, fx);
+                let launch = {
+                    let mut st = d.lock();
+                    let fx = st.desk.clear_routine(now_ms());
+                    apply(&d, &mut st, fx)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::ClearWaiting => {
-                let mut st = d.lock();
-                let fx = st.desk.clear_waiting(now_ms());
-                apply(&d, &mut st, fx);
+                let launch = {
+                    let mut st = d.lock();
+                    let fx = st.desk.clear_waiting(now_ms());
+                    apply(&d, &mut st, fx)
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply::ok()
             }
             Request::Dnd { on } => {
-                let mut st = d.lock();
-                let on = on.unwrap_or(!st.desk.dnd());
-                let fx = st.desk.set_dnd(on, now_ms());
-                apply(&d, &mut st, fx);
+                let (on, launch) = {
+                    let mut st = d.lock();
+                    let on = on.unwrap_or(!st.desk.dnd());
+                    let fx = st.desk.set_dnd(on, now_ms());
+                    (on, apply(&d, &mut st, fx))
+                };
+                if let Some(session) = launch {
+                    spawn_board(session);
+                }
                 Reply {
                     dnd: Some(on),
                     ..Reply::ok()
@@ -457,15 +654,25 @@ fn clock(d: Shared) {
     loop {
         let now = now_ms();
         let fx = st.desk.tick(now);
-        if !fx.is_empty() {
-            apply(&d, &mut st, fx);
-        }
+        let mut launch = if !fx.is_empty() {
+            apply(&d, &mut st, fx)
+        } else {
+            None
+        };
         if pruned.elapsed() >= PRUNE_EVERY {
             pruned = Instant::now();
             let before = now.saturating_sub(st.cfg.history.keep_days as u64 * 86_400_000);
             let _ = d.store.send(StoreOp::Prune(before));
             let fx = st.desk.forget(before);
-            apply(&d, &mut st, fx);
+            if let Some(next) = apply(&d, &mut st, fx) {
+                launch = Some(next);
+            }
+        }
+        if let Some(session) = launch {
+            drop(st);
+            spawn_board(session);
+            st = d.lock();
+            continue;
         }
         let wait = st
             .desk
@@ -480,12 +687,26 @@ fn clock(d: Shared) {
     }
 }
 
-fn store_thread(store: Store, rx: mpsc::Receiver<StoreOp>, keep_days: u32) {
+fn store_thread(
+    store: Store,
+    rx: mpsc::Receiver<StoreOp>,
+    keep_days: u32,
+    image_cache: Arc<Mutex<ImageCache>>,
+) {
     for op in rx {
         let r = match op {
             StoreOp::Put(n, hints) => store.put(&n, hints.as_ref()),
+            StoreOp::SaveDnd(on) => {
+                save_dnd(on);
+                Ok(())
+            }
             StoreOp::Prune(before) => store.prune(before).map(|_| {
-                telegraph_core::image::prune(&paths::images_dir(), keep_days);
+                if telegraph_core::image::prune(&paths::images_dir(), keep_days) > 0 {
+                    image_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_known();
+                }
             }),
         };
         if let Err(e) = r {
@@ -563,6 +784,7 @@ pub fn run(replace: bool) -> Result<i32> {
     );
     let (sig_tx, sig_rx) = mpsc::channel::<Signal>();
     let (store_tx, store_rx) = mpsc::channel::<StoreOp>();
+    let (img_tx, img_rx) = mpsc::sync_channel::<ImageOp>(IMAGE_QUEUE);
     let board = std::env::var_os("TELEGRAPH_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let keep_days = cfg.history.keep_days;
     let d: Shared = Arc::new(Daemon {
@@ -575,14 +797,24 @@ pub fn run(replace: bool) -> Result<i32> {
             board_started: None,
             session: Session::current(),
             last_bar: String::new(),
+            last_notes_rev: None,
             next_sub: 0,
         }),
         cv: Condvar::new(),
         signals: sig_tx,
         store: store_tx,
+        image_cache: Arc::new(Mutex::new(ImageCache::default())),
+        images: img_tx,
         board,
     });
-    std::thread::spawn(move || store_thread(store, store_rx, keep_days));
+    {
+        let image_cache = Arc::clone(&d.image_cache);
+        std::thread::spawn(move || store_thread(store, store_rx, keep_days, image_cache));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || image_thread(d, img_rx));
+    }
 
     // The interfaces first, then the name: a call that arrives as soon as
     // the name is ours finds them.
@@ -636,12 +868,6 @@ pub fn run(replace: bool) -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || clock(d));
-    }
-    // The popups need the drawer process; start it now rather than on the
-    // first notification, inside a Wayland session.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        let mut st = d.lock();
-        start_board(&d, &mut st);
     }
     loop {
         match listener.accept() {

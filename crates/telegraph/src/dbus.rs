@@ -44,7 +44,8 @@ impl Notifications {
         hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
-        let hints = parse_hints(&hints, &telegraph_core::paths::images_dir());
+        let images = telegraph_core::paths::images_dir();
+        let hints = parse_hints_with(&hints, |px| daemon::queue_image(&self.d, &images, px));
         daemon::notify(
             &self.d,
             Incoming {
@@ -137,7 +138,16 @@ pub fn emit(conn: &Connection, s: &Signal) -> zbus::Result<()> {
 
 /// The hints Telegraph acts on, every hint as JSON for the history, and
 /// pixel data saved under `images` as a PNG.
+#[cfg(test)]
 pub fn parse_hints(hints: &HashMap<String, OwnedVariant>, images: &std::path::Path) -> Hints {
+    parse_hints_with(hints, |px| telegraph_core::image::save(images, &px))
+}
+
+/// Like [`parse_hints`], handing decoded pixel data to `save_image`.
+pub fn parse_hints_with(
+    hints: &HashMap<String, OwnedVariant>,
+    mut save_image: impl FnMut(Pixels) -> anyhow::Result<std::path::PathBuf>,
+) -> Hints {
     let mut h = Hints::default();
     let mut keys: Vec<&String> = hints.keys().collect();
     keys.sort();
@@ -158,7 +168,7 @@ pub fn parse_hints(hints: &HashMap<String, OwnedVariant>, images: &std::path::Pa
     // The newest name first: an app may send the old ones too.
     for k in ["image-data", "image_data", "icon_data"] {
         let Some(v) = hints.get(k) else { continue };
-        match pixels(v).map(|px| telegraph_core::image::save(images, &px)) {
+        match pixels(v).map(&mut save_image) {
             Some(Ok(path)) => {
                 h.image_file = Some(path.to_string_lossy().into_owned());
                 break;

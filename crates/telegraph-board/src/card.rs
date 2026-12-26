@@ -3,6 +3,11 @@
 
 use bar_anchor::widgets::{label, wrapped};
 use gtk::prelude::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, mpsc};
+use std::time::SystemTime;
 use telegraph_core::model::{Level, Note};
 use telegraph_core::protocol::Request;
 
@@ -13,19 +18,42 @@ pub const CLOSE: &str = "\u{f0156}";
 /// Something the board tells its owner from another thread.
 pub type Errors = async_channel::Sender<String>;
 
-/// Sends a request off the GTK thread; its error, if any, goes to `errors`
-/// so a button that cannot work says why instead of doing nothing.
+/// Maximum number of decoded downscaled textures kept in memory.
+const MAX_TEX_CACHE: usize = 64;
+
+type TexKey = (PathBuf, SystemTime, i32);
+
+thread_local! {
+    static TEX_CACHE: RefCell<VecDeque<(TexKey, gtk::gdk::Texture)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn sender() -> &'static mpsc::Sender<(Request, Errors)> {
+    static TX: OnceLock<mpsc::Sender<(Request, Errors)>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Request, Errors)>();
+        std::thread::Builder::new()
+            .name("telegraph-req".into())
+            .spawn(move || {
+                while let Ok((req, errors)) = rx.recv() {
+                    let error = match telegraph_core::protocol::request(&req) {
+                        Ok(r) => r.error,
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    if let Some(e) = error {
+                        let _ = errors.send_blocking(e);
+                    }
+                }
+            })
+            .expect("spawn request worker");
+        tx
+    })
+}
+
+/// Sends a request on the single FIFO worker thread off the GTK thread; its
+/// error, if any, goes to `errors` so a button that cannot work says why
+/// instead of doing nothing.
 pub fn send(errors: &Errors, req: Request) {
-    let errors = errors.clone();
-    std::thread::spawn(move || {
-        let error = match telegraph_core::protocol::request(&req) {
-            Ok(r) => r.error,
-            Err(e) => Some(format!("{e:#}")),
-        };
-        if let Some(e) = error {
-            let _ = errors.send_blocking(e);
-        }
-    });
+    let _ = sender().send((req, errors.clone()));
 }
 
 /// The tooltip, and the name a screen reader reads instead of a glyph.
@@ -53,21 +81,82 @@ pub fn set_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     }
 }
 
+fn max_scale_factor() -> i32 {
+    gtk::gdk::Display::default()
+        .map(|d| {
+            let monitors = d.monitors();
+            (0..monitors.n_items())
+                .filter_map(|i| monitors.item(i))
+                .filter_map(|o| o.downcast::<gtk::gdk::Monitor>().ok())
+                .map(|m| m.scale_factor())
+                .max()
+                .unwrap_or(1)
+        })
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn load_texture(path: &Path, target: i32) -> Option<gtk::gdk::Texture> {
+    let use_scale = match gtk::gdk_pixbuf::Pixbuf::file_info(path) {
+        Some((format, w, h)) => {
+            format.is_scalable() || w <= 0 || h <= 0 || w > target || h > target
+        }
+        None => true,
+    };
+    let pixbuf = if use_scale {
+        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, target, target, true).ok()?
+    } else {
+        gtk::gdk_pixbuf::Pixbuf::from_file(path).ok()?
+    };
+    Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+fn cached_texture(path: &Path, size: i32) -> Option<gtk::gdk::Texture> {
+    let target = (size.saturating_mul(max_scale_factor())).max(1);
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(t) = mtime {
+        let key = (path.to_path_buf(), t, target);
+        if let Some(tex) = TEX_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let pos = cache.iter().position(|(k, _)| k == &key)?;
+            let entry = cache.remove(pos)?;
+            let tex = entry.1.clone();
+            cache.push_back(entry);
+            Some(tex)
+        }) {
+            return Some(tex);
+        }
+        let tex = load_texture(path, target)?;
+        TEX_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= MAX_TEX_CACHE {
+                cache.pop_front();
+            }
+            cache.push_back((key, tex.clone()));
+        });
+        return Some(tex);
+    }
+    load_texture(path, target)
+}
+
 /// The picture for a notification at `size` pixels: its image, else its
-/// icon (a file or a theme name), else a bell.
-pub fn picture(n: &Note, size: i32) -> gtk::Widget {
-    let file = n
-        .image
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_file())
+/// icon (a file or a theme name), else a bell. Also reports whether `n.image`
+/// was set but not yet present on disk.
+pub fn picture_checked(n: &Note, size: i32) -> (gtk::Widget, bool) {
+    let image_path = n.image.as_deref().map(PathBuf::from);
+    let image_exists = image_path.as_deref().is_some_and(Path::is_file);
+    let missing_image = image_path.is_some() && !image_exists;
+    let file = image_path
+        .filter(|_| image_exists)
         .or_else(|| n.icon_file().filter(|p| p.is_file()));
-    if let Some(path) = file {
-        let img = gtk::Image::from_file(path);
+    if let Some(path) = file
+        && let Some(tex) = cached_texture(&path, size)
+    {
+        let img = gtk::Image::from_paintable(Some(&tex));
         img.set_pixel_size(size);
         img.add_css_class("pic");
         img.set_valign(gtk::Align::Start);
-        return img.upcast();
+        return (img.upcast(), missing_image);
     }
     if let Some(name) = n.icon_name()
         && gtk::gdk::Display::default()
@@ -77,13 +166,13 @@ pub fn picture(n: &Note, size: i32) -> gtk::Widget {
         img.set_pixel_size(size);
         img.add_css_class("pic");
         img.set_valign(gtk::Align::Start);
-        return img.upcast();
+        return (img.upcast(), missing_image);
     }
     let l = label(BELL, &["pic", "glyph"]);
     l.set_size_request(size, size);
     l.set_xalign(0.5);
     l.set_valign(gtk::Align::Start);
-    l.upcast()
+    (l.upcast(), missing_image)
 }
 
 /// The body as safe markup; links open in the browser.
