@@ -6,7 +6,7 @@ _telegraph_apps() {
 _telegraph() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}
-    local commands="toggle show hide dnd ls clear status bar daemon restart help --version"
+    local commands="toggle show hide dnd ls clear status doctor bar daemon restart help --version"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
         return
@@ -21,7 +21,7 @@ _telegraph() {
         dnd) COMPREPLY=($(compgen -W "on off toggle" -- "$cur")) ;;
         ls | list) COMPREPLY=($(compgen -W "--app --since --unread --limit --json" -- "$cur")) ;;
         clear) COMPREPLY=($(compgen -W "--all" -- "$cur")) ;;
-        status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+        status | doctor) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
         daemon) COMPREPLY=($(compgen -W "--replace" -- "$cur")) ;;
     esac
 }

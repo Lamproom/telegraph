@@ -302,6 +302,9 @@ pub struct Shown {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Snapshot {
     pub dnd: bool,
+    /// Popups are held because the screen is shared (`[share] quiet`).
+    #[serde(default)]
+    pub sharing: bool,
     pub level: Level,
     /// Open notifications, and of those the critical ones and the ones that
     /// wait on you (critical + waiting).

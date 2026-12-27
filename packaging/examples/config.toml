@@ -21,6 +21,13 @@ icon_size = 48
 # Critical notifications still pop up while do not disturb is on.
 critical = true
 
+[share]
+# Hold popups while the screen is shared or recorded. They wait in the drawer,
+# and do not disturb stays as you set it.
+quiet = true
+# Critical notifications still pop up during a share. Off, nothing does.
+critical = false
+
 [history]
 # Days the history keeps every notification.
 keep_days = 30

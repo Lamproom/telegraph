@@ -3,6 +3,7 @@
 mod cli;
 mod daemon;
 mod dbus;
+mod share;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

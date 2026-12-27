@@ -71,8 +71,8 @@ notification, and these rules hold:
    window not in it. A board that loses the socket clears its popups.
 2. A popup leaves the screen when its time runs out, when the cap
    (`popups.max`) pushes it off the bottom, when do not disturb comes on,
-   or when its notification ends. Leaving the screen does not end the
-   notification, except a transient one.
+   when a screen share begins, or when its notification ends. Leaving the
+   screen does not end the notification, except a transient one.
 3. A replace (`replaces_id` of an open notification) keeps the id and the
    first arrival time, updates everything else and pops it up again with a
    fresh clock.
@@ -92,12 +92,18 @@ notification, and these rules hold:
    critical ones while `dnd.critical` is on. Turning it on takes every popup
    that may not pop off the screen. Turning it off shows nothing new: what
    arrived meanwhile is in the drawer.
+8. A screen share holds popups the same way while `share.quiet` is on:
+   every popup leaves the screen when it begins and new notifications go
+   straight to the drawer, critical ones too unless `share.critical` is on.
+   With do not disturb on as well, a popup has to pass both. It is separate
+   from do not disturb: it is not kept, changes no `DoNotDisturb` and sends
+   no signal for it.
 
 A test in `desk.rs` runs 200 random sequences of 120 calls (notify,
 replace, close, dismiss, dismiss many, invoke, hover, the clock, do not
-disturb, clear routine, clear waiting, clear all), each round with its own
-cap and timing, and checks after every call that every popup belongs to an
-open notification. At the end of a round the pointer leaves, a day passes,
+disturb, a screen share, a new config, clear routine, clear waiting, clear
+all), each round with its own cap and timing, and checks after every call
+that every popup belongs to an open notification and may be up. At the end of a round the pointer leaves, a day passes,
 and only popups that wait for an answer may still be up.
 
 In the drawer, **Unread** pins waiting and critical notifications (`red`
@@ -119,6 +125,29 @@ keeps numbering after the highest stored id. They come back with
 gone and dismissing them sends no signal. Do not disturb is kept in
 `state.json` beside the history.
 
+## Screen shares
+
+The daemon takes the screen as shared while any of these says so:
+
+- PipeWire's graph has a running or watched screen source, not a camera
+  (`bar_anchor::screencast`): a call or recorder through the portal.
+- Logbook records the screen.
+- The compositor reports casts, for recorders the first two do not see
+  (wlr-screencopy): Hyprland's `screencast` events and niri's `Casts`. sway
+  reports none.
+
+Hyprland's events are read with care (`telegraph_core::share`). A screenshot
+is a start and a stop too, so copying counts once it has gone on for 1
+second. A screen that stands still looks stopped, so the share lasts 10
+seconds past the last stop. PipeWire and Logbook count at once. A share
+through Hyprland's portal is in its events too, so quiet ends up to 10
+seconds after that share does.
+
+PipeWire not answering is never taken for an idle screen: the daemon logs it,
+reconnects, and `telegraph doctor` fails its `screen share` check. With
+`share.quiet` off nothing is watched. A compositor that does not answer for
+about 2 minutes is given up on until the daemon restarts.
+
 ## The lamp
 
 The bar shows one level, the highest any unread notification asks for:
@@ -130,8 +159,10 @@ The bar shows one level, the highest any unread notification asks for:
 - `quiet`: nothing unread.
 
 The line is `{"text", "alt", "class", "tooltip"}`. The text is a bell glyph
-(crossed out under do not disturb, ringing when anything is unread) and, when
-`[bar] show_count = true` (the default), the unread count. `class` is `[level]`, plus `"dnd"`. `alt` is the level, or
+(crossed out under do not disturb, asleep while a screen share holds popups,
+ringing when anything is unread) and, when `[bar] show_count = true` (the
+default), the unread count. `class` is `[level]`, plus `"dnd"` and
+`"sharing"`. `alt` is the level, or
 `dnd-<level>`. The tooltip has counts and app names only: tooltips end up in
 screenshots, and the drawer is where text belongs. The daemon sends a line
 only when it changed.
@@ -154,14 +185,20 @@ their clocks meanwhile.
 
 A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
 `{"event":"snapshot","snapshot":{...}}` when unread notifications,
-counters or do not disturb change, `{"event":"popups","popups":[...]}`
+counters, do not disturb or a screen share change,
+`{"event":"popups","popups":[...]}`
 for popup-only updates (timeouts, transient OSDs, resident actions),
 `show`, `toggle`, `hide`, `hide_for_capture {ms}` and `quit`. A snapshot
-has `dnd`, `level`, `unread`, `needs_you` (critical count), `waiting`
+has `dnd`, `sharing` (a screen share holds popups), `level`, `unread`,
+`needs_you` (critical count), `waiting`
 (critical and waiting count), `popups` (top first) and the newest 200
 open notifications sorted with waiting and critical ones first (`red`
 before `amber`, then newest). The drawer reads anything older and the
 History tab from the database itself, read-only, off the main thread.
+
+The reply to `snapshot` also has `share`, for `telegraph doctor`: `enabled`,
+`pipewire` (it answers), `error` (why not), `compositor` (what is followed
+there) and `sources` (who shares the screen now).
 
 A `ping` reply carries `stale: true` when the daemon's binary was replaced
 by an upgrade; the CLI then restarts it.
@@ -221,6 +258,7 @@ reads it at start (`telegraph restart`).
   (seconds, 0 stays), `sticky` true, `max` 5, `width` 400, `margin_top` 10,
   `margin_right` 10, `icon_size` 48.
 - `[dnd]`: `critical` true.
+- `[share]`: `quiet` true, `critical` false.
 - `[history]`: `keep_days` 30.
 - `[bar]`: `namespace` "waybar", `show_count` true.
 - `[drawer]`: `width` 440, `max_height` 0.8, `gap` 8.
@@ -234,7 +272,6 @@ then `~/.config/telegraph/style.css`.
 0.2 and 0.3 add per-app rules (mute, hold, raise, by app, category and
 text), bundles that fold a burst from one app into one popup, a lane for
 agents and long-running jobs keyed on the `category` hint, snooze, automatic
-quiet during screen shares and full-screen windows, and a weekly noise
-report. The pieces they need are already here: raw hints and the category
-in every row, one place (`Desk::notify`) that decides whether a
+quiet under full-screen windows, and a weekly noise report. The pieces they
+need are already here: raw hints and the category in every row, one place (`Desk::notify`) that decides whether a
 notification pops up, and a schema that migrates.

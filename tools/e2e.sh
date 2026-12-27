@@ -32,6 +32,10 @@ bin=${1:-$(dirname "$0")/../target/debug/telegraph}
 export TELEGRAPH_CONFIG_DIR=$root/config TELEGRAPH_STATE_DIR=$root/state
 export TELEGRAPH_CACHE_DIR=$root/cache TELEGRAPH_RUNTIME_DIR=$root/run
 export TELEGRAPH_NO_BOARD=1
+# No PipeWire, compositor or Logbook of the desktop's: a screen share on it
+# must not hold popups here.
+export XDG_RUNTIME_DIR=$root/xdg LOGBOOK_RUNTIME_DIR=$root/logbook
+unset PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
 unset WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK NIRI_SOCKET
 
 fail() { echo "e2e: $*" >&2; exit 1; }

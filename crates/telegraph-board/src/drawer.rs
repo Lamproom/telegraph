@@ -23,6 +23,7 @@ use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
+use telegraph_core::bar::{BELL_SLEEP, SHARE_QUIET};
 use telegraph_core::config::Config;
 use telegraph_core::model::{Level, Note, Shown, Snapshot, State};
 use telegraph_core::protocol::{Event, Request};
@@ -1078,9 +1079,13 @@ impl Board {
     }
 
     fn render_header(&self, s: &Snapshot) {
-        self.header
-            .lamp
-            .set_text(if s.dnd { BELL_OFF } else { BELL });
+        self.header.lamp.set_text(if s.dnd {
+            BELL_OFF
+        } else if s.sharing {
+            BELL_SLEEP
+        } else {
+            BELL
+        });
         let (status, chip) = match s.level {
             Level::Red => (Status::Stop, "needs you"),
             Level::Amber => (Status::Caution, "waiting"),
@@ -1103,6 +1108,9 @@ impl Board {
         }
         if s.dnd {
             sub.push_str(" \u{b7} popups held");
+        }
+        if s.sharing {
+            sub.push_str(&format!(" \u{b7} {SHARE_QUIET}"));
         }
         self.header.set_sub(&sub);
     }

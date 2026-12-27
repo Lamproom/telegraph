@@ -1,7 +1,8 @@
 /* Telegraph's lamp for ~/.config/waybar/style.css: dim when nothing is
    unread, frost for routine ones, amber when one waits on you or while do
    not disturb holds popups (the bell is crossed out), red only when one
-   needs you, which wins over everything. */
+   needs you, which wins over everything. While a screen share holds popups
+   the bell sleeps and has the class `sharing`; its color stays. */
 #custom-telegraph { color: #9ea6b2; }
 #custom-telegraph.frost { color: #88c0d0; }
 #custom-telegraph.amber,

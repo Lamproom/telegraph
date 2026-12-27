@@ -10,12 +10,15 @@ for whatever you change.
   the tag; its `Anchor` JSON must stay identical across the apps.
 - `telegraph-core`: the model (`model.rs`), the desk (`desk.rs`: every
   change to open notifications and popups, events in, effects out), the
-  history (`store.rs`), body markup (`markup.rs`), `image-data` decoding
+  history (`store.rs`), what the compositor's cast events mean
+  (`share.rs`), body markup (`markup.rs`), `image-data` decoding
   (`image.rs`), the bar line, config, paths and the socket protocol. No
   D-Bus, no UI. A new rule about what pops up or how a notification ends
   belongs in `desk.rs` with a test.
 - `telegraph`: the daemon (`daemon.rs`: threads and the socket around the
-  desk), the D-Bus server (`dbus.rs`: zbus glue and hint parsing only), the
+  desk), the screen-share watch (`share.rs`: PipeWire, Logbook and the
+  compositor into one answer), the D-Bus server (`dbus.rs`: zbus glue and
+  hint parsing only), the
   CLI and the waybar module (one binary, `telegraph`).
 - `telegraph-board`: the Linux GTK4 layer-shell popups (`popups.rs`) and
   drawer (`drawer.rs`), sharing card pieces (`card.rs`). The drawer window,

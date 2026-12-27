@@ -10,6 +10,7 @@ pub mod markup;
 pub mod model;
 pub mod paths;
 pub mod protocol;
+pub mod share;
 pub mod store;
 pub mod thread;
 pub mod time;

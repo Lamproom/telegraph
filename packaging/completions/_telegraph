@@ -17,6 +17,7 @@ _telegraph() {
         'ls:the history, newest first'
         'clear:dismiss routine unread notifications (--all includes waiting/critical)'
         'status:unread counts and do not disturb'
+        'doctor:check the config, the daemon and the screen-share watch'
         'bar:the waybar module (JSON lines)'
         'daemon:run the daemon in the foreground'
         'restart:restart the daemon and the drawer'
@@ -39,7 +40,7 @@ _telegraph() {
                 '--json[print JSON]'
             ;;
         clear) _arguments '--all[also dismiss waiting and critical notifications]' ;;
-        status) _arguments '--json[print JSON]' ;;
+        status | doctor) _arguments '--json[print JSON]' ;;
         daemon) _arguments '--replace[take the name from the running notification daemon]' ;;
     esac
 }

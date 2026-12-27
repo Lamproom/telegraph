@@ -143,9 +143,37 @@ pub struct Reply {
     /// Do not disturb after a `dnd` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnd: Option<bool>,
+    /// In a `snapshot` reply: what the daemon knows of screen shares, for
+    /// `telegraph doctor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Box<ShareHealth>>,
     /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+}
+
+/// Who shares the screen, and whether the daemon can tell.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ShareHealth {
+    /// `[share] quiet` is on. Off, nothing is watched and the rest is empty.
+    pub enabled: bool,
+    /// PipeWire answers. Without it most shares go unseen.
+    pub pipewire: bool,
+    /// Why it does not. `None` with `pipewire` false: not heard from yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// What the compositor's own signal is, or why there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compositor: Option<String>,
+    /// Who shares or records the screen now.
+    pub sources: Vec<String>,
+}
+
+impl ShareHealth {
+    pub fn active(&self) -> bool {
+        !self.sources.is_empty()
+    }
 }
 
 impl Reply {

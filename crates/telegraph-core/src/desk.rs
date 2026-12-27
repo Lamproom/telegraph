@@ -7,9 +7,9 @@
 //! and nowhere else. A popup is on screen exactly while it is in
 //! [`Desk::popups`]; the drawer process draws that list and drops whatever
 //! is not in it. Every way off the screen (its time, the cap, do not
-//! disturb, a dismiss, an action, its app closing it, clear all) goes
-//! through this one place, and a test walks random sequences of all of
-//! them checking that nothing is left behind.
+//! disturb, a screen share, a dismiss, an action, its app closing it, clear
+//! all) goes through this one place, and a test walks random sequences of
+//! all of them checking that nothing is left behind.
 
 use crate::config::Config;
 use crate::markup;
@@ -29,6 +29,10 @@ pub struct Timing {
     pub max: usize,
     /// Critical ones pop up while do not disturb is on.
     pub dnd_critical: bool,
+    /// Popups are held while the screen is shared.
+    pub share_quiet: bool,
+    /// Critical ones pop up during a share.
+    pub share_critical: bool,
 }
 
 impl Timing {
@@ -41,6 +45,8 @@ impl Timing {
             sticky: c.popups.sticky,
             max: c.popups.max.max(1),
             dnd_critical: c.dnd.critical,
+            share_quiet: c.share.quiet,
+            share_critical: c.share.critical,
         }
     }
 
@@ -112,7 +118,10 @@ pub struct Desk {
     /// On screen, top first.
     popups: Vec<Popup>,
     dnd: bool,
-    /// Bumped whenever unread notes, counters, or DND change.
+    /// The screen is shared. Unlike `dnd` this is nobody's choice: it is
+    /// never kept and never announced on the bus.
+    sharing: bool,
+    /// Bumped whenever unread notes, counters, DND or a screen share change.
     notes_rev: u64,
 }
 
@@ -135,6 +144,7 @@ impl Desk {
             open,
             popups: vec![],
             dnd,
+            sharing: false,
             notes_rev: 0,
         }
     }
@@ -164,12 +174,33 @@ impl Desk {
             .collect()
     }
 
-    pub fn set_timing(&mut self, timing: Timing) {
+    /// Takes a new config. Popups it no longer allows (held by a share or
+    /// do not disturb, or over the cap) leave the screen.
+    pub fn set_timing(&mut self, timing: Timing, now: u64) -> Vec<Effect> {
+        if self.timing == timing {
+            return vec![];
+        }
         self.timing = timing;
+        self.notes_rev = self.notes_rev.wrapping_add(1);
+        let mut fx = vec![];
+        self.drop_held(now, &mut fx);
+        self.trim(now, &mut fx);
+        fx.push(Effect::Changed);
+        fx
     }
 
     pub fn dnd(&self) -> bool {
         self.dnd
+    }
+
+    /// Whether the screen is shared, whatever the config makes of it.
+    pub fn sharing(&self) -> bool {
+        self.sharing
+    }
+
+    /// A screen share holds popups now.
+    fn share_holds(&self) -> bool {
+        self.sharing && self.timing.share_quiet
     }
 
     pub fn note(&self, id: u32) -> Option<&Note> {
@@ -254,7 +285,9 @@ impl Desk {
     }
 
     fn may_pop(&self, n: &Note) -> bool {
-        !self.dnd || (n.urgency == Urgency::Critical && self.timing.dnd_critical)
+        let critical = n.urgency == Urgency::Critical;
+        (!self.dnd || (critical && self.timing.dnd_critical))
+            && (!self.share_holds() || (critical && self.timing.share_critical))
     }
 
     /// When a popup of `n` shown at `now` leaves.
@@ -287,6 +320,11 @@ impl Desk {
                 },
             ),
         }
+        self.trim(now, fx);
+    }
+
+    /// The oldest popups over the cap leave the screen.
+    fn trim(&mut self, now: u64, fx: &mut Vec<Effect>) {
         while self.popups.len() > self.timing.max {
             if let Some(p) = self.popups.pop() {
                 self.left_screen(p.id, now, fx);
@@ -294,8 +332,23 @@ impl Desk {
         }
     }
 
-    /// A popup went away on its own (its time, the cap, do not disturb).
-    /// An unread one stays in the drawer; a transient one is over.
+    /// Popups that may not pop up now leave the screen.
+    fn drop_held(&mut self, now: u64, fx: &mut Vec<Effect>) {
+        let off: Vec<u32> = self
+            .popups
+            .iter()
+            .map(|p| p.id)
+            .filter(|id| self.open.get(id).is_none_or(|n| !self.may_pop(n)))
+            .collect();
+        self.popups.retain(|p| !off.contains(&p.id));
+        for id in off {
+            self.left_screen(id, now, fx);
+        }
+    }
+
+    /// A popup went away on its own (its time, the cap, do not disturb, a
+    /// screen share). An unread one stays in the drawer; a transient one is
+    /// over.
     fn left_screen(&mut self, id: u32, now: u64, fx: &mut Vec<Effect>) {
         if self.open.get(&id).is_some_and(|n| n.transient) {
             self.finish(id, State::Expired, Reason::Expired, now, fx);
@@ -520,18 +573,22 @@ impl Desk {
         self.dnd = on;
         self.notes_rev = self.notes_rev.wrapping_add(1);
         let mut fx = vec![Effect::Dnd(on)];
-        if on {
-            let off: Vec<u32> = self
-                .popups
-                .iter()
-                .map(|p| p.id)
-                .filter(|id| self.open.get(id).is_none_or(|n| !self.may_pop(n)))
-                .collect();
-            self.popups.retain(|p| !off.contains(&p.id));
-            for id in off {
-                self.left_screen(id, now, &mut fx);
-            }
+        self.drop_held(now, &mut fx);
+        fx.push(Effect::Changed);
+        fx
+    }
+
+    /// A screen share began or ended. Popups it holds leave the screen at
+    /// once; when it ends, what arrived meanwhile stays in the drawer. Do not
+    /// disturb is not involved.
+    pub fn set_sharing(&mut self, on: bool, now: u64) -> Vec<Effect> {
+        if self.sharing == on {
+            return vec![];
         }
+        self.sharing = on;
+        self.notes_rev = self.notes_rev.wrapping_add(1);
+        let mut fx = vec![];
+        self.drop_held(now, &mut fx);
         fx.push(Effect::Changed);
         fx
     }
@@ -556,6 +613,7 @@ impl Desk {
         });
         Snapshot {
             dnd: self.dnd,
+            sharing: self.share_holds(),
             level: self.level(),
             unread: notes.len() as u32,
             needs_you: notes.iter().filter(|n| n.level() == Level::Red).count() as u32,
@@ -580,7 +638,10 @@ impl Desk {
                 return Err(format!("popup {} has no open notification", p.id));
             };
             if !self.may_pop(n) {
-                return Err(format!("popup {} shows through do not disturb", p.id));
+                return Err(format!(
+                    "popup {} shows through do not disturb or a screen share",
+                    p.id
+                ));
             }
         }
         if self.popups.len() > self.timing.max {
@@ -882,6 +943,106 @@ mod tests {
         d.check().unwrap();
     }
 
+    fn critical(summary: &str) -> Incoming {
+        with(inc(summary), |i| i.hints.urgency = Some(2))
+    }
+
+    #[test]
+    fn a_screen_share_holds_everything() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], false);
+        d.notify(inc("before"), T0);
+        d.notify(critical("crit before"), T0);
+        let (osd, _) = d.notify(with(inc("osd"), |i| i.hints.transient = true), T0);
+        assert_eq!(on_screen(&d).len(), 3);
+        let rev = d.notes_rev();
+
+        let fx = d.set_sharing(true, T0 + 1);
+        assert!(on_screen(&d).is_empty(), "critical ones too");
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Closed {
+                    id: osd,
+                    reason: Reason::Expired
+                },
+                Effect::Changed
+            ],
+            "only the transient one is over, and do not disturb is not touched"
+        );
+        assert_ne!(d.notes_rev(), rev);
+        assert!(d.sharing() && !d.dnd());
+        let s = d.snapshot();
+        assert!(s.sharing && !s.dnd);
+        assert_eq!(s.unread, 2);
+        d.check().unwrap();
+        assert!(d.set_sharing(true, T0 + 2).is_empty());
+
+        // New ones go straight to the drawer.
+        let (id, fx) = d.notify(critical("crit"), T0 + 3);
+        assert_eq!(stored(&fx), vec![State::Unread]);
+        assert!(on_screen(&d).is_empty());
+        assert!(d.snapshot().notes.iter().any(|n| n.id == id));
+        assert_eq!(d.level(), Level::Red);
+        d.check().unwrap();
+
+        // The end shows nothing old, and new ones pop up again.
+        assert_eq!(d.set_sharing(false, T0 + 4), vec![Effect::Changed]);
+        assert!(on_screen(&d).is_empty() && !d.snapshot().sharing);
+        let (id, _) = d.notify(inc("after"), T0 + 5);
+        assert_eq!(on_screen(&d), vec![id]);
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn a_screen_share_and_do_not_disturb_are_apart() {
+        let mut d = Desk::new(Timing::default(), 1, vec![], true);
+        d.set_sharing(true, T0);
+        d.notify(critical("both"), T0);
+        assert!(on_screen(&d).is_empty(), "the share holds what dnd lets by");
+        assert_eq!(d.set_dnd(false, T0)[0], Effect::Dnd(false));
+        d.notify(critical("share"), T0);
+        assert!(on_screen(&d).is_empty() && d.sharing());
+        d.set_dnd(true, T0);
+        d.set_sharing(false, T0);
+        assert!(d.dnd(), "a share's end leaves do not disturb on");
+
+        // Critical ones may pass a share, but not do not disturb as well.
+        let t = Timing {
+            share_critical: true,
+            dnd_critical: false,
+            ..Timing::default()
+        };
+        let mut d = Desk::new(t, 1, vec![], false);
+        d.set_sharing(true, T0);
+        d.notify(inc("routine"), T0);
+        let (c, _) = d.notify(critical("crit"), T0);
+        assert_eq!(on_screen(&d), vec![c]);
+        d.set_dnd(true, T0);
+        d.notify(critical("crit"), T0);
+        assert!(on_screen(&d).is_empty());
+        d.check().unwrap();
+    }
+
+    #[test]
+    fn a_new_config_during_a_share_counts_at_once() {
+        let off = Timing {
+            share_quiet: false,
+            ..Timing::default()
+        };
+        let mut d = Desk::new(off.clone(), 1, vec![], false);
+        d.set_sharing(true, T0);
+        let (id, _) = d.notify(inc("a"), T0);
+        assert_eq!(on_screen(&d), vec![id], "automatic quiet is off");
+        assert!(d.sharing() && !d.snapshot().sharing);
+        assert_eq!(
+            d.set_timing(Timing::default(), T0 + 1),
+            vec![Effect::Changed]
+        );
+        assert!(on_screen(&d).is_empty() && d.snapshot().sharing);
+        assert!(d.set_timing(Timing::default(), T0 + 1).is_empty());
+        d.check().unwrap();
+    }
+
     #[test]
     fn after_a_restart_old_ones_have_no_actions() {
         let mut d = Desk::new(Timing::default(), 1, vec![], false);
@@ -1089,19 +1250,21 @@ mod tests {
             seed % n
         };
         for round in 0..200 {
-            let t = Timing {
+            let timing = |next: &mut dyn FnMut(u64) -> u64| Timing {
                 max: 1 + next(5) as usize,
                 sticky: next(2) == 0,
                 dnd_critical: next(2) == 0,
+                share_quiet: next(4) != 0,
+                share_critical: next(2) == 0,
                 ..Timing::default()
             };
-            let mut d = Desk::new(t, 1, vec![], false);
+            let mut d = Desk::new(timing(&mut next), 1, vec![], false);
             let mut now = T0;
             let mut ids: Vec<u32> = vec![];
             for _ in 0..120 {
                 now += next(4000);
                 let pick = |ids: &[u32], r: u64| ids.get(r as usize % ids.len().max(1)).copied();
-                match next(10) {
+                match next(11) {
                     0..=3 => {
                         let i = with(inc("n"), |i| {
                             i.hints.urgency = Some(next(3) as u8);
@@ -1139,6 +1302,12 @@ mod tests {
                     8 => {
                         d.set_dnd(next(2) == 0, now);
                     }
+                    9 => {
+                        let (on, dnd) = (next(2) == 0, d.dnd());
+                        let fx = d.set_sharing(on, now);
+                        assert_eq!((d.sharing(), d.dnd()), (on, dnd));
+                        assert!(!fx.iter().any(|e| matches!(e, Effect::Dnd(_))));
+                    }
                     _ => match next(20) {
                         0 => {
                             d.clear_all(now);
@@ -1157,6 +1326,9 @@ mod tests {
                                 }
                             }
                             d.dismiss_many(&subset, now);
+                        }
+                        4 | 5 => {
+                            d.set_timing(timing(&mut next), now);
                         }
                         _ => {
                             d.tick(now);

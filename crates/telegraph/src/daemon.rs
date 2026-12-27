@@ -21,7 +21,7 @@ use telegraph_core::config::Config;
 use telegraph_core::desk::{Desk, Effect, Timing};
 use telegraph_core::image::{self, ImageCache, Pixels, Reserve};
 use telegraph_core::model::{Incoming, Note};
-use telegraph_core::protocol::{Event, Reply, Request, Session, SubKind};
+use telegraph_core::protocol::{Event, Reply, Request, Session, ShareHealth, SubKind};
 use telegraph_core::store::Store;
 use telegraph_core::transport::{Listener, Stream};
 use telegraph_core::{now_ms, paths};
@@ -36,6 +36,8 @@ pub struct State {
     board_started: Option<Instant>,
     /// The session the last click came from, to start the drawer in.
     session: Option<Session>,
+    /// Who shares the screen, and whether that can be seen at all.
+    share: ShareHealth,
     last_bar: String,
     last_notes_rev: Option<u64>,
     next_sub: u64,
@@ -308,6 +310,52 @@ pub fn close(d: &Shared, id: u32) {
     }
 }
 
+/// Something shares the screen or no longer does, or the watch lost or found
+/// PipeWire.
+fn share_changed(d: &Shared, health: ShareHealth) {
+    let launch = {
+        let mut st = d.lock();
+        for line in share_log(&st.share, &health) {
+            eprintln!("telegraph: {line}");
+        }
+        let on = health.active();
+        st.share = health;
+        let fx = st.desk.set_sharing(on, now_ms());
+        apply(d, &mut st, fx)
+    };
+    if let Some(session) = launch {
+        spawn_board(session);
+    }
+}
+
+/// What the log says about a change in the share watch.
+fn share_log(before: &ShareHealth, now: &ShareHealth) -> Vec<String> {
+    let mut lines = vec![];
+    match &now.error {
+        Some(e) if before.error != now.error => lines.push(format!(
+            "cannot see screen shares through PipeWire, so popups may show in one: {e}"
+        )),
+        None if now.pipewire && !before.pipewire => {
+            lines.push("watching PipeWire for screen shares".into());
+        }
+        _ => {}
+    }
+    if before.compositor != now.compositor
+        && let Some(c) = &now.compositor
+    {
+        lines.push(format!("screen shares: {c}"));
+    }
+    match (before.active(), now.active()) {
+        (false, true) => lines.push(format!(
+            "the screen is shared ({}): popups held",
+            now.sources.join(", ")
+        )),
+        (true, false) => lines.push("the screen is no longer shared".into()),
+        _ => {}
+    }
+    lines
+}
+
 fn load_dnd() -> bool {
     std::fs::read_to_string(paths::state_file())
         .ok()
@@ -500,10 +548,14 @@ fn handle(d: Shared, stream: Stream) {
                 );
                 retire(&mut d.lock());
             }
-            Request::Snapshot => Reply {
-                snapshot: Some(Box::new(d.lock().desk.snapshot())),
-                ..Reply::ok()
-            },
+            Request::Snapshot => {
+                let st = d.lock();
+                Reply {
+                    snapshot: Some(Box::new(st.desk.snapshot())),
+                    share: Some(Box::new(st.share.clone())),
+                    ..Reply::ok()
+                }
+            }
             Request::Subscribe { kind, .. } => {
                 let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
                 let Some(id) = subscribe(&d, kind, writer) else {
@@ -790,6 +842,7 @@ pub fn run(replace: bool) -> Result<i32> {
     let (img_tx, img_rx) = mpsc::sync_channel::<ImageOp>(IMAGE_QUEUE);
     let board = std::env::var_os("TELEGRAPH_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let keep_days = cfg.history.keep_days;
+    let share_quiet = cfg.share.quiet;
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
             desk,
@@ -799,6 +852,10 @@ pub fn run(replace: bool) -> Result<i32> {
             pending: None,
             board_started: None,
             session: Session::current(),
+            share: ShareHealth {
+                enabled: share_quiet,
+                ..Default::default()
+            },
             last_bar: String::new(),
             last_notes_rev: None,
             next_sub: 0,
@@ -818,6 +875,12 @@ pub fn run(replace: bool) -> Result<i32> {
         let d = d.clone();
         std::thread::spawn(move || image_thread(d, img_rx));
     }
+    // Before the name is ours, so a share already running holds the first
+    // popup too. Kept until the daemon exits: dropping it ends the watch.
+    let _share = share_quiet.then(|| {
+        let d = d.clone();
+        crate::share::watch(move |health| share_changed(&d, health))
+    });
 
     // The interfaces first, then the name: a call that arrives as soon as
     // the name is ours finds them.

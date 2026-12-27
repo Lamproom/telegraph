@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub popups: PopupsConfig,
     pub dnd: DndConfig,
+    pub share: ShareConfig,
     pub history: HistoryConfig,
     pub bar: BarConfig,
     pub drawer: DrawerConfig,
@@ -63,6 +64,26 @@ pub struct DndConfig {
 impl Default for DndConfig {
     fn default() -> Self {
         DndConfig { critical: true }
+    }
+}
+
+/// Automatic quiet while the screen is shared or recorded. It is not do not
+/// disturb: it comes and goes with the share and never touches that switch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Hold popups while the screen is shared.
+    pub quiet: bool,
+    /// Critical notifications still pop up during a share.
+    pub critical: bool,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        ShareConfig {
+            quiet: true,
+            critical: false,
+        }
     }
 }
 
@@ -162,7 +183,7 @@ mod tests {
     #[test]
     fn the_example_parses() {
         let text = include_str!("../../../packaging/examples/config.toml");
-        Config::parse(text).unwrap();
+        assert_eq!(Config::parse(text).unwrap(), Config::default());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use std::io::Write;
 use std::time::Duration;
 use telegraph_core::config::Config;
-use telegraph_core::protocol::{Request, Session, SubKind};
+use telegraph_core::protocol::{Request, Session, ShareHealth, SubKind};
 use telegraph_core::store::{Query, Store};
 use telegraph_core::{now_ms, paths};
 
@@ -20,7 +20,7 @@ Usage:
                                     2h, 1d or 2w
   telegraph clear [--all]           dismiss routine unread notifications (--all includes waiting/critical)
   telegraph status [--json]         unread counts and do not disturb
-  telegraph doctor [--json]         check config, daemon, unread count and DND
+  telegraph doctor [--json]         check config, daemon and screen-share watch
   telegraph bar                     the waybar module (prints JSON lines)
   telegraph daemon [--replace]      run the daemon in the foreground
   telegraph restart                 restart the daemon and the drawer
@@ -227,6 +227,7 @@ fn status(json: bool) -> Result<i32> {
     if json {
         let v = serde_json::json!({
             "dnd": s.dnd,
+            "sharing": s.sharing,
             "level": s.level.as_str(),
             "unread": s.unread,
             "needs_you": s.needs_you,
@@ -244,7 +245,61 @@ fn status(json: bool) -> Result<i32> {
         "do not disturb",
         if s.dnd { "on" } else { "off" }
     );
+    if s.sharing {
+        println!("{:<15}popups held", "screen share");
+    }
     Ok(0)
+}
+
+/// The snapshot reply, once the share watch has heard from PipeWire or given
+/// up on it: a daemon that has just started needs a moment.
+fn settled_snapshot() -> Result<telegraph_core::protocol::Reply> {
+    let mut tries = 0;
+    loop {
+        let r = send(&Request::Snapshot)?;
+        let waiting = r
+            .share
+            .as_ref()
+            .is_some_and(|s| s.enabled && !s.pipewire && s.error.is_none());
+        if !waiting || tries >= 20 {
+            return Ok(r);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How well the daemon can see screen shares. Not seeing PipeWire is a
+/// failure: popups would show in a share.
+fn share_check(share: Option<&ShareHealth>) -> (&'static str, String) {
+    let Some(s) = share else {
+        return (
+            "fail",
+            "the running daemon does not say; run `telegraph restart`".into(),
+        );
+    };
+    if !s.enabled {
+        return ("info", "automatic quiet is off ([share] quiet)".into());
+    }
+    let now = if s.active() {
+        format!("shared now ({}), popups held", s.sources.join(", "))
+    } else {
+        "not shared now".into()
+    };
+    let compositor = s
+        .compositor
+        .as_ref()
+        .map(|c| format!("; {c}"))
+        .unwrap_or_default();
+    if s.pipewire {
+        ("ok", format!("PipeWire connected; {now}{compositor}"))
+    } else {
+        let why = s.error.as_deref().unwrap_or("PipeWire has not answered");
+        (
+            "fail",
+            format!("cannot see shares through PipeWire: {why}; {now}{compositor}"),
+        )
+    }
 }
 
 fn doctor(json: bool) -> Result<i32> {
@@ -259,8 +314,9 @@ fn doctor(json: bool) -> Result<i32> {
     } else {
         checks.push(("config", "info", "no config file, using defaults".into()));
     }
-    match send(&Request::Snapshot) {
+    match settled_snapshot() {
         Ok(r) => {
+            let (level, detail) = share_check(r.share.as_deref());
             let s = r.snapshot.unwrap_or_default();
             checks.push((
                 "daemon",
@@ -272,6 +328,7 @@ fn doctor(json: bool) -> Result<i32> {
                     if s.dnd { "on" } else { "off" }
                 ),
             ));
+            checks.push(("screen share", level, detail));
         }
         Err(_) if !telegraph_core::transport::daemon_alive() => {
             checks.push(("daemon", "fail", "not running".into()));
@@ -503,6 +560,7 @@ mod tests {
             "clear",
             "--all",
             "status",
+            "doctor",
             "bar",
             "daemon",
             "restart",

@@ -43,6 +43,10 @@ Open or close the drawer.
 Do not disturb: popups are held (critical ones still show) and notifications
 go straight to the drawer.
 With no argument, print whether it is on.
+While the screen is shared or recorded popups are held on their own, critical
+ones too, without turning this on; see
+.B [share]
+in the config.
 .TP
 .BR ls " [" \-\-app
 .IR name ] " " [ \-\-since
@@ -70,6 +74,10 @@ dismiss every unread notification including waiting and critical ones.
 .BR status " [" \-\-json ]
 Unread counts, the lamp's colour and do not disturb.
 .TP
+.BR doctor " [" \-\-json ]
+Check the config, the daemon and whether it can see screen shares.
+Exits 1 when something is wrong, such as no connection to PipeWire.
+.TP
 .B bar
 The waybar module: one JSON line per change.
 .TP
@@ -83,7 +91,7 @@ Restart the daemon (through systemd when telegraph.service runs it).
 .SH FILES
 .TP
 .I ~/.config/telegraph/config.toml
-Timeouts, the popups' size and place, how long the history keeps things.
+Timeouts, the popups' size and place, quiet during screen shares, how long the history keeps things.
 .TP
 .I ~/.config/telegraph/style.css
 CSS over the drawer and the popups.

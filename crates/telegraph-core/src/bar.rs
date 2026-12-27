@@ -12,22 +12,29 @@ use serde::{Deserialize, Serialize};
 pub struct BarLine {
     pub text: String,
     /// The level first (`quiet`, `frost`, `amber`, `red`), then `dnd` while
-    /// do not disturb is on.
+    /// do not disturb is on and `sharing` while a screen share holds popups.
     pub class: Vec<String>,
     /// `<level>` or `dnd-<level>`, for `format-icons`.
     pub alt: String,
     pub tooltip: String,
 }
 
-/// The bell, the bell with something waiting, and the bell off.
+/// The bell, the bell with something waiting, the bell off (do not disturb)
+/// and the bell asleep (a screen share).
 pub const BELL: &str = "\u{f009c}";
 pub const BELL_RING: &str = "\u{f009a}";
 pub const BELL_OFF: &str = "\u{f009b}";
+pub const BELL_SLEEP: &str = "\u{f00a0}";
+
+/// What the bar and the drawer call a screen share that holds popups.
+pub const SHARE_QUIET: &str = "Quiet (screen share)";
 
 pub fn line(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     let level = s.level;
     let glyph = if s.dnd {
         BELL_OFF
+    } else if s.sharing {
+        BELL_SLEEP
     } else if level == Level::Quiet {
         BELL
     } else {
@@ -41,6 +48,9 @@ pub fn line(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     let mut class = vec![level.as_str().to_string()];
     if s.dnd {
         class.push("dnd".into());
+    }
+    if s.sharing {
+        class.push("sharing".into());
     }
     let alt = if s.dnd {
         format!("dnd-{}", level.as_str())
@@ -65,6 +75,9 @@ fn tooltip(s: &Snapshot) -> String {
     lines.push(head);
     if s.dnd {
         lines.push("Do not disturb: popups held".into());
+    }
+    if s.sharing {
+        lines.push(format!("{SHARE_QUIET}: popups held"));
     }
     // How many from each app, most first.
     let mut apps: Vec<(String, u32)> = vec![];
@@ -192,5 +205,27 @@ mod tests {
         assert_eq!(l.text, format!("{BELL_OFF} 2"));
         assert_eq!(l.class, vec!["frost", "dnd"]);
         assert_eq!(l.alt, "dnd-frost");
+    }
+
+    #[test]
+    fn a_screen_share_is_not_do_not_disturb() {
+        let cfg = crate::config::BarConfig::default();
+        let mut s = Snapshot {
+            sharing: true,
+            level: Level::Frost,
+            unread: 2,
+            ..Default::default()
+        };
+        let l = line(&s, &cfg);
+        assert_eq!(l.text, format!("{BELL_SLEEP} 2"));
+        assert_eq!(l.class, vec!["frost", "sharing"]);
+        assert_eq!(l.alt, "frost");
+        assert_eq!(l.tooltip, "2 unread\nQuiet (screen share): popups held");
+        // With both, your own switch has the glyph and the tooltip has both.
+        s.dnd = true;
+        let l = line(&s, &cfg);
+        assert_eq!(l.text, format!("{BELL_OFF} 2"));
+        assert_eq!(l.class, vec!["frost", "dnd", "sharing"]);
+        assert_eq!(l.tooltip.lines().count(), 3);
     }
 }

@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use telegraph_core::model::Snapshot;
 use telegraph_core::protocol::Reply;
@@ -86,6 +87,10 @@ fn telegraph(dir: &Path, address: &str) -> Command {
         ("TELEGRAPH_STATE_DIR", "state"),
         ("TELEGRAPH_CACHE_DIR", "cache"),
         ("TELEGRAPH_RUNTIME_DIR", "run"),
+        // Nothing there: a screen share or recording on the desktop, or its
+        // compositor, must not hold a test's popups.
+        ("XDG_RUNTIME_DIR", "xdg"),
+        ("LOGBOOK_RUNTIME_DIR", "logbook"),
     ] {
         c.env(var, dir.join(sub));
     }
@@ -94,7 +99,9 @@ fn telegraph(dir: &Path, address: &str) -> Command {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("SWAYSOCK")
-        .env_remove("NIRI_SOCKET");
+        .env_remove("NIRI_SOCKET")
+        .env_remove("PIPEWIRE_REMOTE")
+        .env_remove("PIPEWIRE_RUNTIME_DIR");
     c
 }
 
@@ -672,6 +679,109 @@ fn do_not_disturb_holds_popups_but_not_critical() {
 
     rig.cli(&["dnd", "toggle"]);
     assert!(!rig.snapshot().dnd);
+}
+
+/// A Logbook that records the screen when told to: the bar line and the
+/// snapshot `bar_anchor::screencast` reads.
+struct Logbook {
+    recording: Arc<AtomicBool>,
+    bars: Arc<Mutex<Vec<UnixStream>>>,
+}
+
+impl Logbook {
+    fn new(rig: &Rig) -> Logbook {
+        let dir = rig.dir.join("logbook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = UnixListener::bind(dir.join("logbook.sock")).unwrap();
+        let recording = Arc::new(AtomicBool::new(false));
+        let bars = Arc::new(Mutex::new(vec![]));
+        let (on, subs) = (recording.clone(), bars.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+                if line.contains("subscribe") {
+                    subs.lock().unwrap().push(s);
+                } else {
+                    let phase = if on.load(Ordering::SeqCst) {
+                        "recording"
+                    } else {
+                        "done"
+                    };
+                    let reply = serde_json::json!({"snapshot": {"screen": {"phase": phase}}});
+                    let _ = writeln!(s, "{reply}");
+                }
+            }
+        });
+        let logbook = Logbook { recording, bars };
+        until("the daemon to follow Logbook", || {
+            (!logbook.bars.lock().unwrap().is_empty()).then_some(())
+        });
+        logbook
+    }
+
+    fn record(&self, on: bool) {
+        self.recording.store(on, Ordering::SeqCst);
+        let class: &[&str] = if on { &["screen"] } else { &[] };
+        for s in self.bars.lock().unwrap().iter_mut() {
+            let _ = writeln!(s, "{}", serde_json::json!({ "class": class }));
+        }
+    }
+}
+
+#[test]
+fn a_screen_share_holds_popups_and_leaves_do_not_disturb_alone() {
+    let rig = Rig::new("share");
+    let logbook = Logbook::new(&rig);
+    let page = || {
+        rig.notify(
+            "pager",
+            0,
+            "Disk full",
+            "",
+            &[],
+            hints(&[("urgency", Value::U8(2))]),
+            -1,
+        )
+    };
+    let before = page();
+    assert_eq!(ids(&rig.snapshot()), vec![before]);
+
+    logbook.record(true);
+    let snap = until("the share", || Some(rig.snapshot()).filter(|s| s.sharing));
+    assert!(ids(&snap).is_empty(), "a critical popup leaves the screen");
+    let during = page();
+    let snap = rig.snapshot();
+    assert!(ids(&snap).is_empty() && !snap.dnd);
+    assert_eq!(snap.unread, 2);
+    assert!(snap.notes.iter().any(|n| n.id == during));
+
+    logbook.record(false);
+    until("the end of the share", || {
+        (!rig.snapshot().sharing).then_some(())
+    });
+    assert!(ids(&rig.snapshot()).is_empty(), "nothing old comes back");
+    let after = page();
+    assert_eq!(ids(&rig.snapshot()), vec![after]);
+    // No PropertiesChanged for DoNotDisturb, and nothing kept.
+    rig.no_signal(Duration::from_millis(200));
+    assert!(!rig.dir.join("state/state.json").exists());
+
+    // There is no PipeWire here, and the doctor does not call that healthy.
+    let out = telegraph(&rig.dir, &rig.address)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let doctor: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let share = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "screen share")
+        .unwrap();
+    assert_eq!(share["level"], "fail", "{share}");
 }
 
 #[test]

@@ -53,6 +53,7 @@ view = sys.argv[1] if len(sys.argv) > 1 else "unread"
 notes = unread + (read if view == "history" else [])
 snap = {
     "dnd": False,
+    "sharing": "--sharing" in sys.argv,
     "level": "red",
     "unread": len(unread),
     "needs_you": 1,

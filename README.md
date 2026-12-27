@@ -65,6 +65,10 @@ or a failed nightly build was waiting. Telegraph replaces all three.
   on, critical ones still pop up, and it survives a restart. It is a D-Bus
   property, so Tannoy and anything else can follow it without asking a
   daemon-specific CLI.
+- **Nothing pops up in a screen share.** While the screen is shared or
+  recorded every popup waits in the drawer, critical ones too, and the ones
+  on screen leave it at once. The bell sleeps and its tooltip says why. It
+  ends with the share and never touches do not disturb.
 
 ## What's in the drawer
 
@@ -109,6 +113,7 @@ telegraph dnd [on|off|toggle]     do not disturb (no argument: whether it is on)
 telegraph ls [--app NAME] [--since SPAN] [--unread] [--limit N] [--json]
 telegraph clear [--all]           dismiss routine unread notifications (--all includes waiting/critical)
 telegraph status [--json]         unread counts and do not disturb
+telegraph doctor [--json]         check config, daemon and screen-share watch
 telegraph bar                     the waybar module (prints JSON lines)
 telegraph daemon [--replace]      run the daemon in the foreground
 telegraph restart                 restart the daemon and the drawer
@@ -135,8 +140,9 @@ carries the man page, shell completions, the systemd unit, the D-Bus service
 file and example configs) or build from source:
 
 ```sh
-# Arch: the drawer's libraries
-sudo pacman -S --needed gtk4 gtk4-layer-shell
+# Arch: the drawer's libraries, and PipeWire to see screen shares (its
+# bindings are generated with clang)
+sudo pacman -S --needed gtk4 gtk4-layer-shell pipewire clang
 
 git clone https://github.com/Lamproom/telegraph
 cd telegraph
@@ -206,7 +212,8 @@ D-Bus service file from `~/.local/share/dbus-1/services/`,
 
 The module prints a bell and the unread count, and a new line only when
 something changes. Its class is `quiet`, `frost`, `amber` or `red`, plus
-`dnd` while do not disturb is on, so you color it in waybar's `style.css`.
+`dnd` while do not disturb is on and `sharing` while a screen share holds
+popups, so you color it in waybar's `style.css`.
 [`packaging/examples/waybar-style.css`](packaging/examples/waybar-style.css)
 has the colors from the hero. The tooltip shows counts and app names, never
 what a notification says, since tooltips end up in screenshots.
@@ -217,9 +224,10 @@ what a notification says, since tooltips end up in screenshots.
 [`packaging/examples/config.toml`](packaging/examples/config.toml) lists
 them with their defaults: how long popups stay by urgency, how many fit on
 screen, their width and margins, whether critical ones break through do not
-disturb, how many days the history keeps and the drawer's size. The drawer
+disturb or a screen share, whether a share holds popups at all, how many
+days the history keeps and the drawer's size. The drawer
 and popups pick up a change at once; `telegraph restart` applies the
-daemon's half (timeouts, history).
+daemon's half (timeouts, screen shares, history).
 
 Restyle every drawer in the suite in `~/.config/bar-anchor/style.css`, or
 only Telegraph's drawer and popups in `~/.config/telegraph/style.css`. A
