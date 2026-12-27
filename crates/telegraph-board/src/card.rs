@@ -50,7 +50,7 @@ fn sender() -> &'static mpsc::Sender<Outgoing> {
                     }
                     if ok && let Some((desktop_entry, had_token)) = out.focus_fallback {
                         std::thread::spawn(move || {
-                            crate::focus::maybe_focus_hypr(&desktop_entry, had_token);
+                            crate::focus::maybe_focus(&desktop_entry, had_token);
                         });
                     }
                 }
@@ -82,7 +82,7 @@ pub fn send(errors: &Errors, req: Request) {
 }
 
 /// Invokes a notification action with an optional activation token and, for
-/// default card clicks, an optional `desktop_entry` for the Hyprland focus
+/// default card clicks, an optional `desktop_entry` for the compositor focus
 /// fallback.
 pub fn invoke(
     errors: &Errors,
