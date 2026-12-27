@@ -139,9 +139,11 @@ The daemon takes the screen as shared while any of these says so:
 Hyprland's events are read with care (`telegraph_core::share`). A screenshot
 is a start and a stop too, so copying counts once it has gone on for 1
 second. A screen that stands still looks stopped, so the share lasts 10
-seconds past the last stop. PipeWire and Logbook count at once. A share
-through Hyprland's portal is in its events too, so quiet ends up to 10
-seconds after that share does.
+seconds past the last stop. PipeWire, Logbook and niri say outright whether
+the screen is shared, so they count at once and end at once. A share through
+Hyprland's portal is in its events too, so quiet ends up to 10 seconds after
+that share does. When niri fails to say, the daemon reconnects after 1
+second and takes the last answer as still true until then.
 
 PipeWire not answering is never taken for an idle screen: the daemon logs it,
 reconnects, and `telegraph doctor` fails its `screen share` check. With
