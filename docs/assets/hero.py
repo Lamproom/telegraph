@@ -86,6 +86,47 @@ class Search(Widget):
                                 ph.color))
 
 
+class Hints(Widget):
+    """`kit::footer_hints`: each key beside what it does, wrapped to the
+    width (a WrapBox, 8 px between pairs and 4 between rows)."""
+    node = "widget"
+
+    def __init__(self, hints, **kw):
+        super().__init__("k-footer-hints", **kw)
+        self.pairs = [kit.HBox([kit.Label(k, "key"), kit.Label(what, "k-hint-text")], 4) for k, what in hints]
+
+    def _rows(self, ctx, path, w):
+        rows, at = [[]], 0.0
+        for p in self.pairs:
+            pw = p.nat_w(ctx, path)
+            if rows[-1] and at + pw > w + 0.01:
+                rows.append([])
+                at = 0.0
+            rows[-1].append((p, at, pw))
+            at += pw + 8
+        return rows
+
+    def _row_h(self, ctx, path, row):
+        return max(p.height(ctx, path, pw) for p, _, pw in row)
+
+    def content_nat(self, ctx, path):
+        return sum(p.nat_w(ctx, path) for p in self.pairs) + 8 * (len(self.pairs) - 1)
+
+    def content_min(self, ctx, path):
+        return max(p.min_w(ctx, path) for p in self.pairs)
+
+    def content_h(self, ctx, path, w):
+        rows = self._rows(ctx, path, w)
+        return sum(self._row_h(ctx, path, r) for r in rows) + 4 * (len(rows) - 1)
+
+    def draw_content(self, ctx, path, x, y, w, h):
+        for row in self._rows(ctx, path, w):
+            rh = self._row_h(ctx, path, row)
+            for p, at, pw in row:
+                p.draw(ctx, path, x + at, y, pw, rh)
+            y += rh + 4
+
+
 class Flow(Widget):
     """A gtk::FlowBox (not homogeneous): as many columns as fit, each as
     wide as its widest child, the room left shared out."""
@@ -253,8 +294,8 @@ def panel(d: Desk) -> kit.Drawn:
         for n in notes:
             rows.append(tile(n, history, k))
             k += 1
-    foot = kit.footer([("j/k", "move"), ("\u23ce", "open"), ("x", "dismiss"), ("/", "search"), ("d", "quiet"),
-                       ("Esc", "")])
+    foot = kit.VBox([Hints([("Enter", "open"), ("j/k", "move"), ("x", "dismiss"), ("c c", "clear"), ("/", "search"),
+                            ("d", "do not disturb"), ("Esc", "close")])], 0, "footer")
     body = [header, tabs, Search("Search 30 days of notifications"), Flow(chips, cls="chips"), line,
             kit.VBox(rows, 6, "notes"), foot]
     return kit.Panel(LOOK, "telegraph", DRAWER_W, body, spacing=10, max_h=MAX_H).draw()
