@@ -12,9 +12,20 @@ in the same commit as the behavior.
   window: the popups (top right, namespace `telegraph-popups`, no keyboard)
   and the drawer (namespace `telegraph`, anchored at the bar icon you
   clicked by `bar_anchor::drawer`). The daemon starts it and starts it again
-  when it has popups to show and no board is listening.
+  when it has popups to show and no board is listening. It starts it in the
+  Wayland session of the last click, or, when that one's socket is gone or
+  there never was one (the bus can start the daemon before the compositor),
+  in the session `systemctl --user show-environment` names now.
 - `telegraph bar` is the waybar module: it subscribes to the socket and
   prints the daemon's lines. It starts the daemon if none is running.
+- When `telegraph.service` is enabled or active, everything that starts or
+  restarts the daemon asks systemd for the unit. A daemon started from the
+  bar would live in the bar's cgroup, die with it and keep the unit from
+  starting. `telegraph restart` moves one that runs outside the unit back
+  under it. A development daemon (`TELEGRAPH_RUNTIME_DIR` is set) never
+  touches the unit.
+- SIGTERM and SIGINT, like `quit`, end the daemon only once the history has
+  everything that waited to be written (3 seconds at most).
 - The CLI talks to the socket, except `telegraph ls`, which reads the
   history read-only and works with no daemon.
 
@@ -35,6 +46,12 @@ spec 1.2:
   activation token, `ActivationToken(id, token)` is emitted immediately before
   `ActionInvoked`.
 
+An image or icon is an absolute path, a `file://` URI (percent-encoded or
+not) or an icon name; `image-path` may be a name too. Of the names, the
+first the icon theme has is shown: the image's, the app's icon, the desktop
+entry. Pictures over 512x512 pixels or 256 KB are decoded off the GTK
+thread.
+
 Hints read: `urgency`, `category`, `desktop-entry`, `image-data` (and the
 old `image_data`, `icon_data`), `image-path` (and `image_path`), `resident`,
 `transient`, `value`. Every hint, read or not, is kept raw in the history as
@@ -42,7 +59,8 @@ JSON (byte arrays as their length) for rules to use later.
 
 `io.github.nathanielinman.Telegraph` on the same path has one property,
 `DoNotDisturb` (boolean, read and write), with `PropertiesChanged` when it
-flips. Tannoy and other readers follow it there.
+flips. Tannoy and other readers follow it there, and setting it does what
+`telegraph dnd` does.
 
 The daemon asks for the name with `DO_NOT_QUEUE` and never sets
 `ALLOW_REPLACEMENT`. If someone else owns it, the daemon says who might
@@ -79,13 +97,15 @@ notification, and these rules hold:
 4. The clock: `expire_timeout` above 0 is used as given; 0 means stay until
    answered when `popups.sticky` is on; -1 takes the urgency's timeout from
    the config, where 0 also means stay. The pointer on a popup stops its
-   clock, and leaving gives it at least 2 seconds.
+   clock, and leaving gives it at least 2 seconds. Popups run on a clock
+   that only goes forward, so setting the system's time neither keeps nor
+   drops one.
 5. An action on a resident notification emits `ActivationToken` (when the
    board supplies one) and `ActionInvoked`, takes its popup away and leaves
    it open. For a `default` card action (click or drawer `o` / fallback
-   Enter), if the board gets no token or Hyprland's `misc:focus_on_activate`
-   is `false`, it falls back to focusing a matching window by `desktop_entry`
-   over Hyprland's IPC socket.
+   Enter), if the board gets no token or the compositor does not focus a
+   window on activation, it focuses the window that matches `desktop_entry`
+   through the compositor's own socket (Hyprland, sway, niri).
 6. If no board is connected (it crashed), the daemon lets every held clock
    run again, so nothing waits on a pointer that is gone.
 7. Do not disturb: new notifications go straight to the drawer, except
@@ -99,11 +119,16 @@ notification, and these rules hold:
    from do not disturb: it is not kept, changes no `DoNotDisturb` and sends
    no signal for it.
 
+9. A transient notification that replaces a stored one ends the stored one
+   (`closed`): it is no longer in the history as unread, and does not come
+   back after a restart.
+
 A test in `desk.rs` runs 200 random sequences of 120 calls (notify,
 replace, close, dismiss, dismiss many, invoke, hover, the clock, do not
 disturb, a screen share, a new config, clear routine, clear waiting, clear
 all), each round with its own cap and timing, and checks after every call
-that every popup belongs to an open notification and may be up. At the end of a round the pointer leaves, a day passes,
+that every popup belongs to an open notification and may be up, and that the
+history has exactly the open ones as unread. At the end of a round the pointer leaves, a day passes,
 and only popups that wait for an answer may still be up.
 
 In the drawer, **Unread** pins waiting and critical notifications (`red`
@@ -114,13 +139,22 @@ notifications exist in the current scope, Clear (and `c` twice) dismisses
 only routine ones and leaves waiting and critical alerts untouched. Once
 only waiting or critical notifications remain (or on the **Waiting** tab),
 Clear switches to **Clear waiting** and requires confirmation (two clicks
-or `c` twice). On **History**, Clear is hidden. When an app chip or search
+or `c` twice). What is confirmed is those notifications: one that arrives
+between the two presses asks again. On **History**, Clear is hidden. When an app chip or search
 query is active, Clear scopes to the matching visible notifications.
 `telegraph clear` dismisses routine notifications by default; pass `--all`
 to dismiss waiting and critical ones as well.
 
+The drawer builds 40 rows at a time, with **Load more** under them. The
+snapshot has the newest 200 unread; past those the drawer says "200 of N"
+and that the older ones are in History. History reaches back
+`history.keep_days`, and shows an open notification the way Unread does,
+with its buttons.
+
 On restart the daemon loads the unread notifications from the history and
-keeps numbering after the highest stored id. They come back with
+keeps numbering after every id it has handed out, transient ones too: ids
+are set aside 1000 at a time in the history (`meta`, `next_id`), ahead of
+their use. They come back with
 `live = false`: their app no longer hears about them, so their buttons are
 gone and dismissing them sends no signal. Do not disturb is kept in
 `state.json` beside the history.
@@ -146,7 +180,8 @@ that share does. When niri fails to say, the daemon reconnects after 1
 second and takes the last answer as still true until then.
 
 PipeWire not answering is never taken for an idle screen: the daemon logs it,
-reconnects, and `telegraph doctor` fails its `screen share` check. With
+reconnects, the bell's tooltip and the drawer say so until it is back, and
+`telegraph doctor` fails its `screen share` check. With
 `share.quiet` off nothing is watched. A compositor that does not answer for
 about 2 minutes is given up on until the daemon restarts.
 
@@ -163,10 +198,13 @@ The bar shows one level, the highest any unread notification asks for:
 The line is `{"text", "alt", "class", "tooltip"}`. The text is a bell glyph
 (crossed out under do not disturb, asleep while a screen share holds popups,
 ringing when anything is unread) and, when `[bar] show_count = true` (the
-default), the unread count. `class` is `[level]`, plus `"dnd"` and
-`"sharing"`. `alt` is the level, or
-`dnd-<level>`. The tooltip has counts and app names only: tooltips end up in
-screenshots, and the drawer is where text belongs. The daemon sends a line
+default), the unread count. `class` is `[level]`, plus `"muted"` under do not
+disturb and `"sharing"`. `alt` is the level, or `dnd-<level>`. Color belongs
+to the level alone, in the bar and in the drawer: do not disturb is a choice,
+not something to look into, so it changes the glyph and never the color. The
+tooltip has counts, app names and what keeps Telegraph from its job
+(`problems`) only: tooltips end up in screenshots, and the drawer is where
+text belongs. The daemon sends a line
 only when it changed.
 
 ## Socket protocol
@@ -191,12 +229,16 @@ A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
 counters, do not disturb or a screen share change,
 `{"event":"popups","popups":[...]}`
 for popup-only updates (timeouts, transient OSDs, resident actions),
+`{"event":"history"}` when the history on disk changed, so an open History
+tab reads it after the write and not before,
 `show`, `toggle`, `hide`, `hide_for_capture {ms}` and `quit`. A snapshot
 has `dnd`, `sharing` (a screen share holds popups), `level`, `unread`,
 `needs_you` (critical count), `waiting`
 (critical and waiting count), `popups` (top first) and the newest 200
 open notifications sorted with waiting and critical ones first (`red`
-before `amber`, then newest). The drawer reads anything older and the
+before `amber`, then newest), and `problems`: sentences about what does not
+work (no history, screen shares unseen), shown at the top of the drawer. The
+drawer reads anything older and the
 History tab from the database itself, read-only, off the main thread.
 
 The reply to `snapshot` also has `share`, for `telegraph doctor`: `enabled`,
@@ -204,18 +246,27 @@ The reply to `snapshot` also has `share`, for `telegraph doctor`: `enabled`,
 there) and `sources` (who shares the screen now).
 
 A `ping` reply carries `stale: true` when the daemon's binary was replaced
-by an upgrade; the CLI then restarts it.
+by an upgrade; the CLI then restarts it. It also has the daemon's `pid`,
+`board_error` (why popups cannot show) and `history_error`, which
+`telegraph doctor` turns into its `systemd`, `popups` and `history` checks.
 
 ## Store
 
 SQLite in WAL mode at `~/.local/state/telegraph/history.db`, versioned by
-`PRAGMA user_version` with migrations applied in order. One table, `notes`:
+`PRAGMA user_version` with migrations applied in order. One small table,
+`meta`, has the ids set aside. The other is `notes`:
 id, app, summary, body (cleaned markup), text (summary and body as plain
 text, for search), icon, image (a file path), actions (JSON pairs),
 urgency, category, desktop_entry, timeout, resident, transient, progress,
 at, updated (Unix ms), state, hints (raw JSON). Indexes on updated, app and
 state. A row is written when a notification arrives, on every replace and
-when it ends; transient ones are never written.
+when it ends; transient ones are never written. While only `progress` moves, a
+row is written at most once a second; its last value always is.
+
+A damaged file is moved to `history.db.damaged-<unix seconds>` and a new one
+started. A history that cannot be opened or written at all leaves that run
+without one. Notifications show either way, and `problems` says what
+happened.
 
 Rows older than `history.keep_days` (30) by `updated` are deleted every 6 hours,
 along with pictures in `~/.cache/telegraph/images` nobody has sent for
@@ -229,7 +280,9 @@ a side, or whose fields disagree with their data, are dropped.
 Everything in a `Notify` comes from any process on the bus. Bodies keep
 `<b>`, `<i>`, `<u>` and `<a href>` with http, https and mailto links, and
 lose every other tag; entities are normalized so the GTK label never fails
-to parse. Icons and image paths are only read, never run. Summaries and
+to parse. A summary is cut at 1 KB and a body at 16 KB, before the desk's
+lock is taken, and cleaning costs time in proportion to the length. A card
+lays out at most the first 2 KB of a body. Icons and image paths are only read, never run. Summaries and
 bodies never reach the bar or a tooltip.
 
 ## Enter in the drawer
@@ -268,11 +321,14 @@ reads it at start (`telegraph restart`).
 - `[theme]`: `font`.
 
 Styles: bar-anchor's shared look, then `~/.config/bar-anchor/style.css`,
-then `~/.config/telegraph/style.css`.
+then `~/.config/telegraph/style.css`. The suite's scale
+(`~/.config/bar-anchor/config.toml`) sizes the popups as it does the drawer:
+their width by its factor, their text by the classes `scale-comfort` and
+`scale-large` on `window.popups`.
 
 ## Later
 
-0.2 and 0.3 add per-app rules (mute, hold, raise, by app, category and
+Not built yet: per-app rules (mute, hold, raise, by app, category and
 text), bundles that fold a burst from one app into one popup, a lane for
 agents and long-running jobs keyed on the `category` hint, snooze, automatic
 quiet under full-screen windows, and a weekly noise report. The pieces they

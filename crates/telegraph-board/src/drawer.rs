@@ -781,6 +781,7 @@ impl Board {
                 ToggleAction::Ignore => {}
             },
             Event::Hide => self.hide(),
+            Event::History => {}
             Event::HideForCapture { ms } => self.popups.cloak(ms),
             // The daemon is going away: so does everything it drew.
             Event::Quit => {

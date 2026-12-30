@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct BarLine {
     pub text: String,
-    /// The level first (`quiet`, `frost`, `amber`, `red`), then `dnd` while
-    /// do not disturb is on and `sharing` while a screen share holds popups.
+    /// The level first (`quiet`, `frost`, `amber`, `red`), then `muted`
+    /// while do not disturb is on and `sharing` while a screen share holds
+    /// popups. Neither is a color: the level alone says what waits. (Not
+    /// `dnd`: Gantry reads that class as a lamp that wants attention.)
     pub class: Vec<String>,
     /// `<level>` or `dnd-<level>`, for `format-icons`.
     pub alt: String,
@@ -47,7 +49,7 @@ pub fn line(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
     };
     let mut class = vec![level.as_str().to_string()];
     if s.dnd {
-        class.push("dnd".into());
+        class.push("muted".into());
     }
     if s.sharing {
         class.push("sharing".into());
@@ -79,6 +81,7 @@ fn tooltip(s: &Snapshot) -> String {
     if s.sharing {
         lines.push(format!("{SHARE_QUIET}: popups held"));
     }
+    lines.extend(s.problems.iter().map(|p| escape(p)));
     // How many from each app, most first.
     let mut apps: Vec<(String, u32)> = vec![];
     for n in &s.notes {
@@ -203,7 +206,7 @@ mod tests {
         };
         let l = line(&s, &crate::config::BarConfig::default());
         assert_eq!(l.text, format!("{BELL_OFF} 2"));
-        assert_eq!(l.class, vec!["frost", "dnd"]);
+        assert_eq!(l.class, vec!["frost", "muted"]);
         assert_eq!(l.alt, "dnd-frost");
     }
 
@@ -225,7 +228,7 @@ mod tests {
         s.dnd = true;
         let l = line(&s, &cfg);
         assert_eq!(l.text, format!("{BELL_OFF} 2"));
-        assert_eq!(l.class, vec!["frost", "dnd", "sharing"]);
+        assert_eq!(l.class, vec!["frost", "muted", "sharing"]);
         assert_eq!(l.tooltip.lines().count(), 3);
     }
 }

@@ -6,6 +6,14 @@
 
 const KEEP: [&str; 3] = ["b", "i", "u"];
 
+/// Longest tag read as one, in bytes; a `<` with no `>` this near is text.
+/// The search stops here too, so a body of nothing but `<` costs no more
+/// than its length.
+const TAG_MAX: usize = 2048;
+
+/// Tags open at once; one nested deeper is dropped and its text stays.
+const DEPTH_MAX: usize = 32;
+
 /// Pango markup that is safe to hand to a label: the allowed tags,
 /// balanced, everything else as text or dropped.
 pub fn sanitize(input: &str) -> String {
@@ -66,11 +74,12 @@ struct Tag {
 /// A tag at the start of `s` and its length, or `None` when the `<` is
 /// text ("a < b", "<3").
 fn tag(s: &str) -> Option<(Tag, usize)> {
-    let end = s.find('>')?;
-    let inner = &s[1..end];
-    if inner.contains('<') || inner.len() > 2048 {
+    let near = &s.as_bytes()[1..s.len().min(TAG_MAX + 2)];
+    let end = 1 + near.iter().position(|b| matches!(b, b'<' | b'>'))?;
+    if s.as_bytes()[end] == b'<' {
         return None;
     }
+    let inner = &s[1..end];
     let (closing, body) = match inner.strip_prefix('/') {
         Some(b) => (true, b),
         None => (false, inner),
@@ -111,6 +120,9 @@ fn apply(t: &Tag, open: &mut Vec<(String, &'static str)>, out: &mut String) {
         if matches!(name, "p" | "div") {
             out.push('\n');
         }
+        return;
+    }
+    if open.len() >= DEPTH_MAX && (name == "a" || KEEP.contains(&name)) {
         return;
     }
     match name {
@@ -237,6 +249,42 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// Text cut to at most `max` bytes, at a character, with an ellipsis when
+/// any of it went.
+pub fn cut(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= max {
+        return s.into();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", s[..end].trim_end()).into()
+}
+
+/// The start of a sanitized body, for a label that shows a few lines of it:
+/// Pango lays out everything it is given, and a pasted log would hold up
+/// the window. The markup stays balanced.
+pub fn clip(markup: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if markup.len() <= max {
+        return markup.into();
+    }
+    // Cutting can only break the tag or reference it lands in.
+    let mut end = max;
+    while !markup.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut head = &markup[..end];
+    for (start, stop) in [('<', '>'), ('&', ';')] {
+        if let Some(at) = head.rfind(start)
+            && !head[at..].contains(stop)
+        {
+            head = &head[..at];
+        }
+    }
+    sanitize(&format!("{}\u{2026}", head.trim_end())).into()
+}
+
 /// The text of markup (or of a body as sent): tags dropped, entities read.
 pub fn plain(markup: &str) -> String {
     let mut out = String::with_capacity(markup.len());
@@ -359,6 +407,32 @@ mod tests {
     #[test]
     fn control_characters_go() {
         assert_eq!(sanitize("a\u{7}b\nc"), "ab\nc");
+    }
+
+    /// Bodies that took seconds each: every `<` looked through the rest.
+    #[test]
+    fn hostile_bodies_cost_their_length() {
+        let start = std::time::Instant::now();
+        assert_eq!(sanitize(&"<".repeat(1_000_000)).len(), 4_000_000);
+        plain(&"<".repeat(1_000_000));
+        let nested = "<b>".repeat(50_000) + &"<i>".repeat(50_000) + &"</i>".repeat(50_000);
+        let out = sanitize(&nested);
+        assert_eq!(out.matches("<b>").count(), out.matches("</b>").count());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn clipping_keeps_markup_whole() {
+        assert_eq!(clip("<b>short</b>", 100), "<b>short</b>");
+        assert_eq!(clip("<b>bold text</b>", 9), "<b>bold t\u{2026}</b>");
+        // Never inside a tag or a reference.
+        let long = r#"see <a href="https://x.io/?a=1&amp;b=2">here</a> &amp; <i>é</i>"#;
+        for max in 0..long.len() {
+            let c = clip(long, max);
+            assert_eq!(sanitize(&c), c, "cut at {max}");
+            assert!(!plain(&c).contains("href"), "cut at {max}: {c}");
+        }
+        assert_eq!(cut("é€ü", 4), "é\u{2026}");
     }
 
     #[test]

@@ -258,6 +258,20 @@ impl Rig {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// The daemon again, after it ended.
+    fn start(&mut self) {
+        let daemon = telegraph(&self.dir, &self.address)
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.daemon = Some(daemon);
+        until("the daemon back", || {
+            (self.owner() && UnixStream::connect(self.socket()).is_ok()).then_some(())
+        });
+    }
+
     fn stop(&mut self) {
         if let Some(mut d) = self.daemon.take() {
             let _ = d.kill();
@@ -657,16 +671,7 @@ fn do_not_disturb_holds_popups_but_not_critical() {
     // It survives a restart.
     let mut rig = rig;
     rig.stop();
-    let daemon = telegraph(&rig.dir, &rig.address)
-        .arg("daemon")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    rig.daemon = Some(daemon);
-    until("the daemon back", || {
-        (rig.owner() && UnixStream::connect(rig.socket()).is_ok()).then_some(())
-    });
+    rig.start();
     let snap = rig.snapshot();
     assert!(snap.dnd);
     assert!(
@@ -677,8 +682,66 @@ fn do_not_disturb_holds_popups_but_not_critical() {
     let next = rig.simple("after restart");
     assert!(next > loud, "ids carry on: {next} after {loud}");
 
-    rig.cli(&["dnd", "toggle"]);
-    assert!(!rig.snapshot().dnd);
+    // Written as the property, the way Tannoy would.
+    rig.call::<_, ()>(
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        &(TELEGRAPH_IFACE, "DoNotDisturb", Value::Bool(false)),
+    )
+    .unwrap();
+    assert!(!rig.snapshot().dnd && !dnd(&rig));
+}
+
+/// `systemctl stop` right after a notification: it is in the history, and an
+/// id a transient one had (never stored) is not handed out again.
+#[test]
+fn a_stop_loses_nothing_and_ids_are_never_reused() {
+    let mut rig = Rig::new("stop");
+    let kept = rig.simple("kept");
+    let osd = rig.notify(
+        "osd",
+        0,
+        "Volume",
+        "",
+        &[],
+        hints(&[("transient", Value::Bool(true))]),
+        -1,
+    );
+    assert!(osd > kept);
+    let mut daemon = rig.daemon.take().unwrap();
+    // SAFETY: signals the child this test started and has not waited for.
+    unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+    let status = until("the daemon to end", || daemon.try_wait().unwrap());
+    assert!(status.success(), "{status}");
+
+    rig.start();
+    assert!(rig.snapshot().notes.iter().any(|n| n.id == kept));
+    let next = rig.simple("after");
+    assert!(next > osd, "{next} was {osd}'s before");
+}
+
+/// A damaged history must not keep notifications from showing.
+#[test]
+fn a_damaged_history_is_set_aside() {
+    let mut rig = Rig::new("damaged");
+    rig.stop();
+    let state = rig.dir.join("state");
+    for f in ["history.db-wal", "history.db-shm"] {
+        let _ = std::fs::remove_file(state.join(f));
+    }
+    std::fs::write(state.join("history.db"), "not a database ".repeat(1000)).unwrap();
+    rig.start();
+    let id = rig.simple("still here");
+    let snap = rig.snapshot();
+    assert_eq!(ids(&snap), vec![id]);
+    // There may be another: no PipeWire where the tests run.
+    assert!(snap.problems[0].contains("damaged"), "{:?}", snap.problems);
+    assert!(std::fs::read_dir(&state).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("history.db.damaged-")
+    }));
 }
 
 /// A Logbook that records the screen when told to: the bar line and the
@@ -886,7 +949,9 @@ fn clear_keeps_waiting_until_all() {
 
 #[test]
 fn bar_lines_follow_the_most_urgent() {
-    let rig = Rig::new("bar");
+    // Without the screen-share watch: where there is no PipeWire the tooltip
+    // says so, which is one more line at any moment.
+    let rig = Rig::with_config("bar", Some("[share]\nquiet = false\n"));
     let mut s = UnixStream::connect(rig.socket()).unwrap();
     s.set_read_timeout(Some(WAIT)).unwrap();
     writeln!(s, r#"{{"cmd":"subscribe","kind":"bar"}}"#).unwrap();
@@ -916,7 +981,7 @@ fn bar_lines_follow_the_most_urgent() {
         "the tooltip never shows text: {tip}"
     );
     rig.cli(&["dnd", "on"]);
-    assert_eq!(next()["class"], serde_json::json!(["red", "dnd"]));
+    assert_eq!(next()["class"], serde_json::json!(["red", "muted"]));
 }
 
 #[test]

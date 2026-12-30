@@ -119,6 +119,24 @@ impl Session {
         })
     }
 
+    /// The session systemd's user manager knows, from the output of
+    /// `systemctl --user show-environment`. A compositor puts its variables
+    /// there once it is up, which can be after the bus started this daemon.
+    pub fn parse_environment(text: &str) -> Option<Session> {
+        let [w, h, s, n] = Self::VARS.map(|v| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(v)?.strip_prefix('='))
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        });
+        w.is_some().then_some(Session {
+            wayland_display: w,
+            hyprland: h,
+            sway: s,
+            niri: n,
+        })
+    }
+
     /// The variables to set (or, with `None`, unset) to run something in it.
     pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
         let values = [
@@ -154,6 +172,17 @@ pub struct Reply {
     /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// In a `ping` reply: the daemon's process, to tell whether systemd
+    /// runs it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// In a `ping` reply: why the last try to start the popups and the
+    /// drawer failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_error: Option<String>,
+    /// In a `ping` reply: what is wrong with the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 /// Who shares the screen, and whether the daemon can tell.
@@ -216,6 +245,8 @@ pub enum Event {
         anchor: Option<Anchor>,
     },
     Hide,
+    /// The history on disk changed: what was read from it is out of date.
+    History,
     /// Keep the popups off screen for `ms` milliseconds, for a screenshot.
     HideForCapture {
         ms: u64,
@@ -275,6 +306,17 @@ pub fn subscribe_raw(kind: SubKind) -> Result<impl Iterator<Item = std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_from_systemd() {
+        let s = Session::parse_environment(
+            "HOME=/home/n\nNIRI_SOCKET=/run/user/1000/niri.sock\nWAYLAND_DISPLAY=wayland-1\n",
+        )
+        .unwrap();
+        assert_eq!(s.wayland_display.as_deref(), Some("wayland-1"));
+        assert_eq!(s.niri.as_deref(), Some("/run/user/1000/niri.sock"));
+        assert_eq!(Session::parse_environment("HOME=/home/n\n"), None);
+    }
 
     #[test]
     fn request_shapes() {

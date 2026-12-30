@@ -10,10 +10,11 @@
 use crate::model::{Action, Note, State, Urgency};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The schema, one migration per version.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE notes (
   id            INTEGER PRIMARY KEY,
   app           TEXT NOT NULL,
@@ -38,7 +39,18 @@ CREATE TABLE notes (
 CREATE INDEX notes_updated ON notes(updated);
 CREATE INDEX notes_app ON notes(app);
 CREATE INDEX notes_state ON notes(state);
-"];
+",
+    "
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+",
+];
+
+/// Ids set aside at a time. A transient notification has an id but no row,
+/// so the ids in use are written down ahead of handing them out.
+pub const ID_BLOCK: u32 = 1000;
 
 pub struct Store {
     conn: Connection,
@@ -67,7 +79,92 @@ pub struct Query {
 const COLUMNS: &str = "id, app, summary, body, icon, image, actions, urgency, category, \
      desktop_entry, timeout, resident, transient, progress, at, updated, state, hints";
 
+/// What the daemon starts from.
+pub struct Start {
+    pub store: Store,
+    pub next_id: u32,
+    pub unread: Vec<Note>,
+    /// Why the history is not the one there was, as a sentence.
+    pub problem: Option<String>,
+}
+
+/// Opens the history, drops what last changed before `before` and reads
+/// what is still open. A damaged file is moved aside for a new one, and one
+/// that cannot be used at all leaves this run without a history: neither
+/// may keep notifications from showing.
+pub fn start(path: &Path, before: u64) -> Result<Start> {
+    let load = |store: Store| -> Result<Start> {
+        store.prune(before)?;
+        let next_id = store.next_id()?;
+        store.reserve_ids(next_id.saturating_add(ID_BLOCK))?;
+        Ok(Start {
+            next_id,
+            unread: store.unread()?,
+            store,
+            problem: None,
+        })
+    };
+    let err = match Store::open(path).and_then(load) {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    // The ids in use went with the file; apps may still hold some. Seconds
+    // since 1970 are past any that were counted up from 1.
+    let past = (crate::now_ms() / 1000).min(u32::MAX as u64) as u32;
+    if damaged(&err)
+        && let Ok(aside) = set_aside(path)
+        && let Ok(s) = Store::open(path).and_then(load)
+    {
+        s.store.reserve_ids(past.saturating_add(ID_BLOCK))?;
+        return Ok(Start {
+            next_id: past,
+            problem: Some(format!(
+                "The history was damaged ({err:#}), so a new one was started. The old file is {}",
+                crate::paths::tilde(&aside)
+            )),
+            ..s
+        });
+    }
+    Ok(Start {
+        next_id: past,
+        problem: Some(format!(
+            "The history cannot be used, so nothing is being kept: {err:#}"
+        )),
+        ..Store::in_memory().and_then(load)?
+    })
+}
+
+fn damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        .is_some_and(|c| matches!(c, DatabaseCorrupt | NotADatabase))
+}
+
+/// Moves the history and its WAL to `history.db.damaged-<time>`.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let with = |p: &Path, suffix: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    let aside = with(path, &format!(".damaged-{}", crate::now_ms() / 1000));
+    std::fs::rename(path, &aside)?;
+    for part in ["-wal", "-shm"] {
+        let _ = std::fs::rename(with(path, part), with(&aside, part));
+    }
+    Ok(aside)
+}
+
 impl Store {
+    fn in_memory() -> Result<Store> {
+        let store = Store {
+            conn: Connection::open_in_memory()?,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
     /// Opens (or makes) the history for writing.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(dir) = path.parent() {
@@ -172,14 +269,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The highest id handed out, so ids go on from there after a restart.
-    pub fn max_id(&self) -> Result<u32> {
-        let id: Option<i64> = self
-            .conn
-            .query_row("SELECT MAX(id) FROM notes", [], |r| r.get(0))
-            .optional()?
-            .flatten();
-        Ok(id.unwrap_or(0).clamp(0, u32::MAX as i64) as u32)
+    /// The first id no notification has had, stored or transient, in this
+    /// run or an earlier one.
+    pub fn next_id(&self) -> Result<u32> {
+        let id: Option<i64> = self.conn.query_row(
+            "SELECT MAX(n) FROM (SELECT MAX(id) AS n FROM notes
+               UNION ALL SELECT value FROM meta WHERE key = 'ids')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((id.unwrap_or(0).clamp(0, u32::MAX as i64) as u32).saturating_add(1))
+    }
+
+    /// Notes that ids up to `upto` may be in use from now on.
+    pub fn reserve_ids(&self, upto: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('ids', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+            [upto],
+        )?;
+        Ok(())
     }
 
     /// Forgets notifications that last changed before `before` (Unix ms).
@@ -308,7 +417,7 @@ mod tests {
     fn keeps_notes_and_their_hints() {
         let path = temp("keep");
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.max_id().unwrap(), 0);
+        assert_eq!(s.next_id().unwrap(), 1);
         let hints = serde_json::json!({"urgency": 2, "sender-pid": 4242});
         s.put(&note(7, "Slack", "hi", 100), Some(&hints)).unwrap();
         let back = s.get(7).unwrap().unwrap();
@@ -323,7 +432,7 @@ mod tests {
         let back = s.get(7).unwrap().unwrap();
         assert_eq!(back.hints, hints);
         assert_eq!(back.note.state, State::Dismissed);
-        assert_eq!(s.max_id().unwrap(), 7);
+        assert_eq!(s.next_id().unwrap(), 8);
         assert!(s.unread().unwrap().is_empty());
         // Reopening migrates nothing twice.
         drop(s);
@@ -405,6 +514,51 @@ mod tests {
         );
         assert!(r.put(&note(9, "x", "y", 1), None).is_err(), "read only");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ids_are_not_handed_out_twice() {
+        let path = temp("ids");
+        let first = start(&path, 0).unwrap();
+        assert_eq!(first.next_id, 1);
+        drop(first);
+        // Ids 1 and up may have gone to transient ones, which left no row.
+        assert!(start(&path, 0).unwrap().next_id > ID_BLOCK);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_history_is_set_aside() {
+        let path = temp("damaged");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not a database, not even close to one".repeat(50)).unwrap();
+        let s = start(&path, 0).unwrap();
+        assert!(s.problem.unwrap().contains("damaged"));
+        s.store.put(&note(1, "a", "b", 1), None).unwrap();
+        drop(s.store);
+        let s = start(&path, 0).unwrap();
+        assert!(s.problem.is_none());
+        assert_eq!(s.unread.len(), 1);
+        let kept = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("damaged")
+            })
+            .count();
+        assert_eq!(kept, 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The place for it is a file: nothing to move aside, and still a start.
+    #[test]
+    fn an_unusable_history_does_not_stop_the_daemon() {
+        let dir = temp("unusable");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, "x").unwrap();
+        let s = start(&dir.join("history.db"), 0).unwrap();
+        assert!(s.problem.unwrap().contains("nothing is being kept"));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

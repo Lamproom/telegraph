@@ -7,7 +7,7 @@ use crate::daemon::{self, Shared};
 use std::collections::HashMap;
 use telegraph_core::image::Pixels;
 use telegraph_core::model::{Hints, Incoming};
-use zbus::{Connection, OwnedVariant, Variant, interface};
+use zbus::{Connection, OwnedVariant, Signature, Variant, interface};
 
 pub const NAME: &str = "org.freedesktop.Notifications";
 pub const PATH: &str = "/org/freedesktop/Notifications";
@@ -45,7 +45,7 @@ impl Notifications {
         expire_timeout: i32,
     ) -> u32 {
         let images = telegraph_core::paths::images_dir();
-        let hints = parse_hints_with(&hints, |px| daemon::queue_image(&self.d, &images, px));
+        let hints = parse_hints_with(hints, |px| daemon::queue_image(&self.d, &images, px));
         daemon::notify(
             &self.d,
             Incoming {
@@ -86,11 +86,16 @@ pub struct Control {
 
 #[interface(name = "io.github.nathanielinman.Telegraph")]
 impl Control {
-    /// Do not disturb. Changes are announced with PropertiesChanged; set it
-    /// with `telegraph dnd`.
+    /// Do not disturb. Changes are announced with PropertiesChanged.
     #[zbus(property(emits_changed_signal = "true"))]
     async fn do_not_disturb(&self) -> bool {
         self.d.lock().desk.dnd()
+    }
+
+    /// zbus announces a change made here itself.
+    #[zbus(property)]
+    async fn set_do_not_disturb(&self, on: bool) {
+        daemon::set_dnd(&self.d, Some(on), false);
     }
 }
 
@@ -149,12 +154,13 @@ pub fn emit(conn: &Connection, s: &Signal) -> zbus::Result<()> {
 /// pixel data saved under `images` as a PNG.
 #[cfg(test)]
 pub fn parse_hints(hints: &HashMap<String, OwnedVariant>, images: &std::path::Path) -> Hints {
+    let hints = hints.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     parse_hints_with(hints, |px| telegraph_core::image::save(images, &px))
 }
 
 /// Like [`parse_hints`], handing decoded pixel data to `save_image`.
 pub fn parse_hints_with(
-    hints: &HashMap<String, OwnedVariant>,
+    mut hints: HashMap<String, OwnedVariant>,
     mut save_image: impl FnMut(Pixels) -> anyhow::Result<std::path::PathBuf>,
 ) -> Hints {
     let mut h = Hints::default();
@@ -176,8 +182,8 @@ pub fn parse_hints_with(
     }
     // The newest name first: an app may send the old ones too.
     for k in ["image-data", "image_data", "icon_data"] {
-        let Some(v) = hints.get(k) else { continue };
-        match pixels(v).map(&mut save_image) {
+        let Some(v) = hints.remove(k) else { continue };
+        match pixels(v.into()).map(&mut save_image) {
             Some(Ok(path)) => {
                 h.image_file = Some(path.to_string_lossy().into_owned());
                 break;
@@ -225,25 +231,22 @@ fn string(v: &Variant) -> Option<String> {
     }
 }
 
-fn pixels(v: &Variant) -> Option<Pixels> {
-    let Variant::Structure(s) = inner(v) else {
-        return None;
+/// The `(iiibiiay)` of an `image-data` hint. The pixels are moved, never
+/// looked at as a zbus array: its `inner` makes 64 bytes of each one.
+fn pixels(v: Variant) -> Option<Pixels> {
+    let s = match v {
+        Variant::Variant(i) => return pixels(*i),
+        Variant::Structure(s) => s,
+        _ => return None,
     };
-    let f = s.fields();
+    let mut f = s.into_fields();
     if f.len() != 7 {
         return None;
     }
-    let Variant::Array(data) = &f[6] else {
+    let Some(Variant::Array(data)) = f.pop() else {
         return None;
     };
-    let data = data
-        .inner()
-        .iter()
-        .map(|b| match b {
-            Variant::U8(x) => Some(*x),
-            _ => None,
-        })
-        .collect::<Option<Vec<u8>>>()?;
+    let data = Vec::<u8>::try_from(data).ok()?;
     Some(Pixels {
         width: int(&f[0])? as i32,
         height: int(&f[1])? as i32,
@@ -273,10 +276,7 @@ pub fn json(v: &Variant) -> serde_json::Value {
         Variant::ObjectPath(p) => json!(p.to_string()),
         Variant::Variant(i) => json(i),
         Variant::Array(a) => {
-            if a.inner()
-                .first()
-                .is_some_and(|x| matches!(x, Variant::U8(_)))
-            {
+            if *a.element_signature() == Signature::U8 {
                 json!({ "bytes": a.len() })
             } else {
                 J::Array(a.inner().iter().map(json).collect())

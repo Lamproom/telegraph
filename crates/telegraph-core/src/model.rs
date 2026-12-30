@@ -2,6 +2,7 @@
 //! see of the daemon's state.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// The `urgency` hint.
 #[derive(
@@ -131,6 +132,36 @@ pub fn actions(flat: &[String]) -> Vec<Action> {
         .collect()
 }
 
+/// The file an icon or `image-path` names: an absolute path or a `file://`
+/// URI, whose `%20`s are read. `None` for an icon name.
+pub fn file_path(s: &str) -> Option<PathBuf> {
+    let s = s.trim();
+    let Some(uri) = s.strip_prefix("file://") else {
+        return s.starts_with('/').then(|| s.into());
+    };
+    // file://host/path: only this machine's files.
+    let path = uri.strip_prefix("localhost").unwrap_or(uri);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = |i: usize| (*tail.get(i)? as char).to_digit(16);
+        match (b, hex(0), hex(1)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                rest = &tail[2..];
+            }
+            _ => {
+                out.push(b);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
 /// A notification.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -144,7 +175,8 @@ pub struct Note {
     /// `app_icon` as sent: an icon name, a path or a `file://` URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// A picture file: `image-path`, or `image-data` kept as PNG.
+    /// A picture: a file's path (`image-path`, or `image-data` kept as
+    /// PNG), or the icon name an app sent as `image-path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -228,27 +260,24 @@ impl Note {
     }
 
     /// The icon as a file, when it names one.
-    pub fn icon_file(&self) -> Option<std::path::PathBuf> {
-        let icon = self.icon.as_deref()?.trim();
-        let path = icon.strip_prefix("file://").unwrap_or(icon);
-        path.starts_with('/').then(|| path.into())
+    pub fn icon_file(&self) -> Option<PathBuf> {
+        file_path(self.icon.as_deref()?)
     }
 
-    /// The icon as a theme name: `app_icon` when it is not a file, else the
-    /// desktop entry.
-    pub fn icon_name(&self) -> Option<&str> {
-        let icon = self
-            .icon
-            .as_deref()
+    /// The picture as a file; `None` when `image` is an icon name.
+    pub fn image_file(&self) -> Option<PathBuf> {
+        file_path(self.image.as_deref()?)
+    }
+
+    /// The theme icon names it goes by, best first: `image-path` when that
+    /// is a name (libnotify sends `notify-send -i` there), `app_icon`, then
+    /// the desktop entry.
+    pub fn icon_names(&self) -> impl Iterator<Item = &str> {
+        [&self.image, &self.icon, &self.desktop_entry]
+            .into_iter()
+            .filter_map(|i| i.as_deref())
             .map(str::trim)
-            .filter(|i| !i.is_empty());
-        match icon {
-            Some(i) if !i.starts_with('/') && !i.starts_with("file://") => Some(i),
-            _ => self
-                .desktop_entry
-                .as_deref()
-                .filter(|d| !d.is_empty() && !d.contains('/')),
-        }
+            .filter(|i| !i.is_empty() && !i.contains('/'))
     }
 }
 
@@ -317,10 +346,23 @@ pub struct Snapshot {
     /// Open notifications, newest first; the most recent
     /// [`SNAPSHOT_NOTES`] of them.
     pub notes: Vec<Note>,
+    /// What keeps the daemon from doing its whole job (a history it cannot
+    /// write, screen shares it cannot see), each as a sentence for the
+    /// drawer and the lamp's tooltip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
-/// How many open notifications a snapshot carries. The rest are in the
-/// history, which the drawer reads itself.
+impl Snapshot {
+    /// Adds the daemon's own troubles to what the desk says.
+    pub fn with_problems(mut self, problems: impl IntoIterator<Item = String>) -> Snapshot {
+        self.problems.extend(problems);
+        self
+    }
+}
+
+/// How many open notifications a snapshot carries. The drawer says so when
+/// there are more.
 pub const SNAPSHOT_NOTES: usize = 200;
 
 #[cfg(test)]
@@ -416,13 +458,33 @@ mod tests {
             ..note()
         };
         assert_eq!(n.icon_file(), Some("/usr/share/x.png".into()));
-        assert_eq!(n.icon_name(), Some("slack"));
+        assert_eq!(n.icon_names().collect::<Vec<_>>(), ["slack"]);
         let n = Note {
             icon: Some("dialog-information".into()),
             ..note()
         };
-        assert_eq!(n.icon_name(), Some("dialog-information"));
+        assert_eq!(n.icon_names().collect::<Vec<_>>(), ["dialog-information"]);
         assert_eq!(n.icon_file(), None);
+        // `notify-send -i dialog-warning` arrives as an image-path.
+        let n = Note {
+            image: Some("dialog-warning".into()),
+            desktop_entry: Some("slack".into()),
+            ..note()
+        };
+        assert_eq!(n.image_file(), None);
+        assert_eq!(
+            n.icon_names().collect::<Vec<_>>(),
+            ["dialog-warning", "slack"]
+        );
+        for (uri, path) in [
+            ("file:///tmp/a%20b.png", Some("/tmp/a b.png")),
+            ("file://localhost/tmp/%C3%A9", Some("/tmp/é")),
+            ("file:///tmp/100%", Some("/tmp/100%")),
+            ("/tmp/a%20b.png", Some("/tmp/a%20b.png")),
+            ("file://elsewhere/x.png", None),
+        ] {
+            assert_eq!(file_path(uri), path.map(PathBuf::from), "{uri}");
+        }
     }
 
     #[test]

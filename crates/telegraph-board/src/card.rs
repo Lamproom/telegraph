@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, mpsc};
 use std::time::SystemTime;
+use telegraph_core::markup;
 use telegraph_core::model::{Level, Note};
 use telegraph_core::protocol::Request;
 
@@ -159,58 +160,153 @@ fn load_texture(path: &Path, target: i32) -> Option<gtk::gdk::Texture> {
     Some(gtk::gdk::Texture::for_pixbuf(&pixbuf))
 }
 
-fn cached_texture(path: &Path, size: i32) -> Option<gtk::gdk::Texture> {
-    let target = (size.saturating_mul(max_scale_factor())).max(1);
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if let Some(t) = mtime {
-        let key = (path.to_path_buf(), t, target);
-        if let Some(tex) = TEX_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            let pos = cache.iter().position(|(k, _)| k == &key)?;
-            let entry = cache.remove(pos)?;
-            let tex = entry.1.clone();
-            cache.push_back(entry);
-            Some(tex)
-        }) {
-            return Some(tex);
-        }
-        let tex = load_texture(path, target)?;
-        TEX_CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            if cache.len() >= MAX_TEX_CACHE {
-                cache.pop_front();
-            }
-            cache.push_back((key, tex.clone()));
-        });
-        return Some(tex);
+/// A picture decoded away from the GTK thread, whose objects cannot move
+/// between threads: the bytes do.
+struct Decoded {
+    width: i32,
+    height: i32,
+    stride: usize,
+    alpha: bool,
+    bytes: Vec<u8>,
+}
+
+/// Files over this many bytes, or pictures over this many pixels, are
+/// decoded on another thread. What Telegraph saves itself is at most
+/// 256x256 and quicker to decode than to hand over.
+const INLINE_BYTES: u64 = 256 * 1024;
+const INLINE_PIXELS: i64 = 512 * 512;
+
+fn is_large(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > INLINE_BYTES)
+        || gtk::gdk_pixbuf::Pixbuf::file_info(path)
+            .is_some_and(|(_, w, h)| w as i64 * h as i64 > INLINE_PIXELS)
+}
+
+fn decode(path: &Path, target: i32) -> Option<Decoded> {
+    let p = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, target, target, true).ok()?;
+    Some(Decoded {
+        width: p.width(),
+        height: p.height(),
+        stride: p.rowstride() as usize,
+        alpha: p.has_alpha(),
+        bytes: p.read_pixel_bytes().to_vec(),
+    })
+}
+
+impl Decoded {
+    fn texture(self) -> gtk::gdk::Texture {
+        let format = if self.alpha {
+            gtk::gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gtk::gdk::MemoryFormat::R8g8b8
+        };
+        gtk::gdk::MemoryTexture::new(
+            self.width,
+            self.height,
+            format,
+            &gtk::glib::Bytes::from_owned(self.bytes),
+            self.stride,
+        )
+        .upcast()
     }
-    load_texture(path, target)
+}
+
+/// The size a picture shown at `size` is decoded to.
+fn target_size(size: i32) -> i32 {
+    size.saturating_mul(max_scale_factor()).max(1)
+}
+
+fn tex_key(path: &Path, target: i32) -> Option<TexKey> {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some((path.to_path_buf(), mtime, target))
+}
+
+fn cached(key: &TexKey) -> Option<gtk::gdk::Texture> {
+    TEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let pos = cache.iter().position(|(k, _)| k == key)?;
+        let entry = cache.remove(pos)?;
+        let tex = entry.1.clone();
+        cache.push_back(entry);
+        Some(tex)
+    })
+}
+
+fn cache(key: TexKey, tex: &gtk::gdk::Texture) {
+    TEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= MAX_TEX_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((key, tex.clone()));
+    });
+}
+
+/// Fills `img` with a large picture once another thread has decoded it. A
+/// file that turns out not to be one gets `fallback`, an icon name.
+fn fill_later(img: &gtk::Image, path: PathBuf, target: i32, fallback: Option<String>) {
+    let (tx, rx) = async_channel::bounded(1);
+    let key = tex_key(&path, target);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(decode(&path, target));
+    });
+    let img = img.downgrade();
+    gtk::glib::spawn_future_local(async move {
+        let decoded = rx.recv().await.ok().flatten();
+        let Some(img) = img.upgrade() else { return };
+        match decoded {
+            Some(d) => {
+                let tex = d.texture();
+                if let Some(key) = key {
+                    cache(key, &tex);
+                }
+                img.set_paintable(Some(&tex));
+            }
+            None => img.set_icon_name(Some(
+                fallback.as_deref().unwrap_or("dialog-information-symbolic"),
+            )),
+        }
+    });
+}
+
+/// `path` as an image at `size` pixels, now or, for a large one, soon.
+fn file_picture(path: &Path, size: i32, fallback: Option<&str>) -> Option<gtk::Image> {
+    let target = target_size(size);
+    let key = tex_key(path, target)?;
+    if let Some(tex) = cached(&key) {
+        return Some(gtk::Image::from_paintable(Some(&tex)));
+    }
+    if is_large(path) {
+        let img = gtk::Image::new();
+        fill_later(&img, path.to_path_buf(), target, fallback.map(String::from));
+        return Some(img);
+    }
+    let tex = load_texture(path, target)?;
+    cache(key, &tex);
+    Some(gtk::Image::from_paintable(Some(&tex)))
+}
+
+/// `n.image` names a file that is not on disk yet.
+pub fn image_missing(n: &Note) -> bool {
+    n.image_file().is_some_and(|p| !p.is_file())
 }
 
 /// The picture for a notification at `size` pixels: its image, else its
 /// icon (a file or a theme name), else a bell. Also reports whether `n.image`
 /// was set but not yet present on disk.
 pub fn picture_checked(n: &Note, size: i32) -> (gtk::Widget, bool) {
-    let image_path = n.image.as_deref().map(PathBuf::from);
-    let image_exists = image_path.as_deref().is_some_and(Path::is_file);
-    let missing_image = image_path.is_some() && !image_exists;
-    let file = image_path
-        .filter(|_| image_exists)
-        .or_else(|| n.icon_file().filter(|p| p.is_file()));
-    if let Some(path) = file
-        && let Some(tex) = cached_texture(&path, size)
-    {
-        let img = gtk::Image::from_paintable(Some(&tex));
-        img.set_pixel_size(size);
-        img.add_css_class("pic");
-        img.set_valign(gtk::Align::Start);
-        return (img.upcast(), missing_image);
-    }
-    if let Some(name) = n.icon_name()
-        && gtk::gdk::Display::default()
-            .is_some_and(|d| gtk::IconTheme::for_display(&d).has_icon(name))
-    {
-        let img = gtk::Image::from_icon_name(name);
+    let missing_image = image_missing(n);
+    let theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+    let name = n
+        .icon_names()
+        .find(|name| theme.as_ref().is_some_and(|t| t.has_icon(name)));
+    let img = [n.image_file(), n.icon_file()]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_file())
+        .find_map(|p| file_picture(&p, size, name))
+        .or_else(|| name.map(gtk::Image::from_icon_name));
+    if let Some(img) = img {
         img.set_pixel_size(size);
         img.add_css_class("pic");
         img.set_valign(gtk::Align::Start);
@@ -223,13 +319,17 @@ pub fn picture_checked(n: &Note, size: i32) -> (gtk::Widget, bool) {
     (l.upcast(), missing_image)
 }
 
+/// Most of a text handed to a label that shows a few lines of it: Pango
+/// lays out all it gets, and 100 KB took over half a second.
+const SHOWN_MAX: usize = 2048;
+
 /// The body as safe markup; links open in the browser.
 pub fn body(n: &Note, lines: i32) -> Option<gtk::Label> {
     if n.body.trim().is_empty() {
         return None;
     }
     let l = narrow(wrapped("", &["body"], Some(lines)));
-    l.set_markup(&n.body);
+    l.set_markup(&markup::clip(&n.body, SHOWN_MAX));
     Some(l)
 }
 
@@ -240,7 +340,11 @@ pub fn summary(n: &Note, lines: i32) -> gtk::Label {
     } else {
         &n.summary
     };
-    narrow(wrapped(text, &["summary"], Some(lines)))
+    narrow(wrapped(
+        &markup::cut(text, SHOWN_MAX),
+        &["summary"],
+        Some(lines),
+    ))
 }
 
 /// Keeps a label from asking for its whole text on one line. GTK gives a
