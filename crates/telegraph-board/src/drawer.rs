@@ -2,7 +2,7 @@
 //!
 //! Three views: Unread (everything still open, waiting and critical alerts
 //! pinned on top), Waiting (the ones that need you or wait for an answer)
-//! and History (the last 30 days from the store, read here off the GTK
+//! and History (`history.keep_days` from the store, read here off the GTK
 //! thread). A search and a chip per app narrow any of them. Clear sweeps
 //! routine notifications first and asks for confirmation before clearing
 //! waiting or critical ones. The keys are bar-anchor's convention plus j
@@ -16,8 +16,9 @@ use crate::thread;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::kit;
 use bar_anchor::link::Link;
-use bar_anchor::widgets::{self, Again, Footer, Header, Notice, Status, Tabs, Tone, label};
+use bar_anchor::widgets::{self, Again, Header, Notice, Status, Tabs, Tone, label};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
@@ -46,12 +47,10 @@ pub enum Msg {
 /// Telegraph's own widgets, over bar-anchor's look.
 pub const APP_CSS: &str = include_str!("style.css");
 
-/// How far back the History view reaches.
-const HISTORY_DAYS: u64 = 30;
 /// Most rows the History view fetches.
 const HISTORY_ROWS: usize = 400;
-/// Rows materialized per History page before clicking "Load more".
-const HISTORY_PAGE: usize = 40;
+/// Rows built per page before clicking "Load more".
+const PAGE: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -197,6 +196,8 @@ enum ClearPlan {
     },
     AllWaiting {
         count: u32,
+        /// Which ones, when the snapshot has them all.
+        ids: Vec<u32>,
     },
     FilteredRoutine {
         ids: Vec<u32>,
@@ -219,7 +220,7 @@ impl ClearPlan {
 
     fn count(&self) -> usize {
         match self {
-            ClearPlan::AllRoutine { count, .. } | ClearPlan::AllWaiting { count } => {
+            ClearPlan::AllRoutine { count, .. } | ClearPlan::AllWaiting { count, .. } => {
                 *count as usize
             }
             ClearPlan::FilteredRoutine { ids, .. } | ClearPlan::FilteredWaiting { ids, .. } => {
@@ -231,7 +232,8 @@ impl ClearPlan {
     fn confirm_key(&self) -> String {
         match self {
             ClearPlan::AllRoutine { count, .. } => format!("all-routine:{count}"),
-            ClearPlan::AllWaiting { count } => format!("all-waiting:{count}"),
+            // By id: an alert that came since the first press asks again.
+            ClearPlan::AllWaiting { count, ids } => format!("all-waiting:{count}:{ids:?}"),
             ClearPlan::FilteredRoutine { ids, .. } => {
                 let list: Vec<String> = ids.iter().map(u32::to_string).collect();
                 format!("filtered-routine:{}", list.join(","))
@@ -246,6 +248,10 @@ impl ClearPlan {
     fn request(&self) -> Request {
         match self {
             ClearPlan::AllRoutine { .. } => Request::ClearRoutine,
+            // Only what was confirmed, not what arrives on the way.
+            ClearPlan::AllWaiting { count, ids } if ids.len() == *count as usize => {
+                Request::DismissMany { ids: ids.clone() }
+            }
             ClearPlan::AllWaiting { .. } => Request::ClearWaiting,
             ClearPlan::FilteredRoutine { ids, .. } | ClearPlan::FilteredWaiting { ids, .. } => {
                 Request::DismissMany { ids: ids.clone() }
@@ -303,7 +309,7 @@ impl ClearPlan {
                 "Dismiss {count} routine notification{}; {kept_waiting} waiting/critical stay (c twice)",
                 if *count == 1 { "" } else { "s" }
             ),
-            ClearPlan::AllWaiting { count } => format!(
+            ClearPlan::AllWaiting { count, .. } => format!(
                 "Dismiss {count} waiting/critical notification{} (click or c twice)",
                 if *count == 1 { "" } else { "s" }
             ),
@@ -358,7 +364,7 @@ impl ClearPlan {
             ClearPlan::FilteredRoutine { ids, .. } => {
                 format!("Press c again to clear {} routine", ids.len())
             }
-            ClearPlan::AllWaiting { count } => {
+            ClearPlan::AllWaiting { count, .. } => {
                 format!("Press c again to clear {count} waiting")
             }
             ClearPlan::FilteredWaiting { ids, .. } => {
@@ -404,27 +410,90 @@ fn clear_plan(
             _ => None,
         };
     }
-    let waiting_n = snap
-        .waiting
-        .max(snap.notes.iter().filter(|n| waiting(n)).count() as u32);
+    let mut ids: Vec<u32> = snap
+        .notes
+        .iter()
+        .filter(|n| waiting(n))
+        .map(|n| n.id)
+        .collect();
+    ids.sort_unstable();
+    let waiting_n = snap.waiting.max(ids.len() as u32);
     let routine_n = snap.unread.saturating_sub(waiting_n);
     match view {
         View::Unread if routine_n > 0 => Some(ClearPlan::AllRoutine {
             count: routine_n,
             kept_waiting: waiting_n,
         }),
-        View::Unread | View::Waiting if waiting_n > 0 => {
-            Some(ClearPlan::AllWaiting { count: waiting_n })
-        }
+        View::Unread | View::Waiting if waiting_n > 0 => Some(ClearPlan::AllWaiting {
+            count: waiting_n,
+            ids,
+        }),
         _ => None,
     }
 }
 
 struct Tile {
     id: u32,
+    /// What it was built from, and for which kind of view, to tell whether
+    /// it can stay.
+    built: Note,
+    history: bool,
     missing_image: bool,
-    image: Option<String>,
+    time: gtk::Label,
     root: gtk::Box,
+}
+
+/// How long ago, or in the history when, `n` last changed.
+fn when(n: &Note, now: u64, history: bool) -> String {
+    if history {
+        telegraph_core::time::stamp(now, n.updated)
+    } else {
+        telegraph_core::time::ago(now, n.updated)
+    }
+}
+
+/// Makes `want` the children of `b`, in order. Widgets that stay are not
+/// touched, so the pointer and the scroll position stay with them.
+fn arrange(b: &gtk::Box, want: &[gtk::Widget]) {
+    let keep: std::collections::HashSet<&gtk::Widget> = want.iter().collect();
+    let mut child = b.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if !keep.contains(&c) {
+            b.remove(&c);
+        }
+    }
+    let mut prev: Option<&gtk::Widget> = None;
+    for w in want {
+        if w.parent().is_none() {
+            b.insert_child_after(w, prev);
+        } else {
+            b.reorder_child_after(w, prev);
+        }
+        prev = Some(w);
+    }
+}
+
+/// The history's rows, each open one as the daemon has it: a row says
+/// nothing about whether the app still listens.
+fn with_live<'a>(history: &'a [Note], open: &'a [Note]) -> Vec<&'a Note> {
+    let open: std::collections::HashMap<u32, &Note> = open.iter().map(|n| (n.id, n)).collect();
+    history
+        .iter()
+        .map(|n| match open.get(&n.id) {
+            Some(o) if n.state == State::Unread => *o,
+            _ => n,
+        })
+        .collect()
+}
+
+/// The search field's hint.
+fn search_hint(keep_days: u32) -> String {
+    format!("Search {} of notifications", days(keep_days))
+}
+
+fn days(n: u32) -> String {
+    format!("{n} day{}", if n == 1 { "" } else { "s" })
 }
 
 struct ChipButton {
@@ -448,6 +517,8 @@ pub struct Board {
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
     online: Cell<bool>,
+    /// What is wrong with the config, until it is fixed.
+    config_error: RefCell<Option<String>>,
 
     header: Header,
     notice: Notice,
@@ -476,7 +547,9 @@ pub struct Board {
     history: RefCell<Vec<Note>>,
     history_key: RefCell<String>,
     history_wanted: RefCell<String>,
-    history_shown: Cell<usize>,
+    /// Counts the daemon's word that the history on disk changed.
+    history_rev: Cell<u64>,
+    rows_shown: Cell<usize>,
     again: RefCell<Again>,
     clear_gen: Cell<u64>,
     pending_invoke: RefCell<Option<PendingInvoke>>,
@@ -507,11 +580,9 @@ impl Board {
         notice
             .widget()
             .set_accessible_role(gtk::AccessibleRole::Alert);
-        if let Some(e) = cfg_error {
-            notice.set_standing(Some((
-                &format!("Config problem, using defaults: {e}"),
-                Tone::Error,
-            )));
+        let config_error = cfg_error.map(|e| format!("Config problem, using defaults: {e}"));
+        if let Some(e) = &config_error {
+            notice.set_standing(Some((e, Tone::Error)));
         }
 
         let items: Vec<(View, &str)> = View::ALL.iter().map(|v| (*v, v.label())).collect();
@@ -519,7 +590,7 @@ impl Board {
         tabs.select(View::Unread);
 
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Search 30 days of notifications"));
+        search.set_placeholder_text(Some(&search_hint(cfg.history.keep_days)));
         search.add_css_class("search");
         search.set_hexpand(true);
         search.update_property(&[gtk::accessible::Property::Label("Search")]);
@@ -561,16 +632,22 @@ impl Board {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&list));
 
-        let footer = Footer::new();
-        footer.set_hints(&[
-            // Enter and a click open the selected card; a sixth hint
-            // ellipsizes the rest at every scale.
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.add_css_class("footer");
+        let enter: &[(&str, &str)] = if thread::available() {
+            &[("Enter", "ask T3 Code"), ("o", "open")]
+        } else {
+            &[("Enter", "open")]
+        };
+        let rest = [
             ("j/k", "move"),
             ("x", "dismiss"),
+            ("c c", "clear"),
             ("/", "search"),
-            ("d", "quiet"),
-            ("Esc", ""),
-        ]);
+            ("d", "do not disturb"),
+            ("Esc", "close"),
+        ];
+        footer.append(&kit::footer_hints(&[enter, &rest].concat()));
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
@@ -581,7 +658,7 @@ impl Board {
         panel.append(&chips);
         panel.append(&line);
         panel.append(&scroll);
-        panel.append(footer.widget());
+        panel.append(&footer);
 
         let mut options = Options::new("telegraph", "Telegraph");
         options.layer &= layer;
@@ -613,6 +690,7 @@ impl Board {
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             online: Cell::new(false),
+            config_error: RefCell::new(config_error),
             header,
             notice,
             tabs,
@@ -635,7 +713,8 @@ impl Board {
             history: RefCell::new(vec![]),
             history_key: RefCell::new(String::new()),
             history_wanted: RefCell::new(String::new()),
-            history_shown: Cell::new(HISTORY_PAGE),
+            history_rev: Cell::new(0),
+            rows_shown: Cell::new(PAGE),
             again: RefCell::new(Again::default()),
             clear_gen: Cell::new(0),
             pending_invoke: RefCell::new(None),
@@ -656,7 +735,7 @@ impl Board {
         self.search.connect_search_changed(move |e| {
             if let Some(b) = w.upgrade() {
                 b.disarm_clear();
-                b.history_shown.set(HISTORY_PAGE);
+                b.rows_shown.set(PAGE);
                 *b.query.borrow_mut() = e.text().trim().to_string();
                 b.render();
             }
@@ -708,7 +787,7 @@ impl Board {
             b.history.borrow_mut().clear();
             b.history_key.borrow_mut().clear();
             b.history_wanted.borrow_mut().clear();
-            b.history_shown.set(HISTORY_PAGE);
+            b.rows_shown.set(PAGE);
             b.rendered.borrow_mut().clear();
             *b.cached_clear_plan.borrow_mut() = None;
             b.view.set(View::Unread);
@@ -741,17 +820,18 @@ impl Board {
             Msg::ConfigChanged => {
                 let cfg = match Config::load() {
                     (cfg, None) => {
-                        self.notice.set_standing(None);
+                        *self.config_error.borrow_mut() = None;
                         cfg
                     }
                     (_, Some(e)) => {
-                        self.notice.set_standing(Some((
-                            &format!("Config problem, not applied: {e}"),
-                            Tone::Error,
-                        )));
+                        *self.config_error.borrow_mut() =
+                            Some(format!("Config problem, not applied: {e}"));
                         self.cfg.borrow().clone()
                     }
                 };
+                self.sync_standing();
+                self.search
+                    .set_placeholder_text(Some(&search_hint(cfg.history.keep_days)));
                 bar_anchor::look::set_font(cfg.theme.font.as_deref());
                 self.drawer
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
@@ -781,7 +861,12 @@ impl Board {
                 ToggleAction::Ignore => {}
             },
             Event::Hide => self.hide(),
-            Event::History => {}
+            Event::History => {
+                self.history_rev.set(self.history_rev.get().wrapping_add(1));
+                if self.drawer.is_open() && self.view.get() == View::History {
+                    self.want_history();
+                }
+            }
             Event::HideForCapture { ms } => self.popups.cloak(ms),
             // The daemon is going away: so does everything it drew.
             Event::Quit => {
@@ -802,9 +887,26 @@ impl Board {
             *self.history.borrow_mut() = s.notes.clone();
         }
         *self.snap.borrow_mut() = Some(s);
+        self.sync_standing();
         if self.drawer.is_open() {
             self.render();
         }
+    }
+
+    /// The line that stays: a config problem first, then the daemon's own.
+    fn sync_standing(&self) {
+        let snap = self.snap.borrow();
+        let problems = snap.iter().flat_map(|s| s.problems.iter().cloned());
+        let said: Vec<String> = self
+            .config_error
+            .borrow()
+            .iter()
+            .cloned()
+            .chain(problems)
+            .collect();
+        let said = said.join("\n");
+        self.notice
+            .set_standing((!said.is_empty()).then_some((said.as_str(), Tone::Error)));
     }
 
     /// Popup-only update: unread notifications and counters did not change.
@@ -873,7 +975,7 @@ impl Board {
                     b.disarm_clear();
                     b.selected.set(None);
                     b.scroll.vadjustment().set_value(0.0);
-                    b.history_shown.set(HISTORY_PAGE);
+                    b.rows_shown.set(PAGE);
                     b.rendered.borrow_mut().clear();
                 }
                 b.render();
@@ -892,7 +994,7 @@ impl Board {
         self.tabs.select(v);
         *self.app.borrow_mut() = None;
         self.selected.set(None);
-        self.history_shown.set(HISTORY_PAGE);
+        self.rows_shown.set(PAGE);
         self.scroll.vadjustment().set_value(0.0);
         self.render();
     }
@@ -916,14 +1018,18 @@ impl Board {
             .as_ref()
             .and_then(|s| s.notes.iter().map(|n| n.updated).max())
             .unwrap_or(0);
-        let key = format!("{query}\u{1f}{unread}\u{1f}{stamp}");
+        // The daemon says when a change is on disk; what was read before that
+        // may miss it.
+        let rev = self.history_rev.get();
+        let days = self.cfg.borrow().history.keep_days;
+        let key = format!("{query}\u{1f}{unread}\u{1f}{stamp}\u{1f}{rev}\u{1f}{days}");
         if *self.history_key.borrow() == key || *self.history_wanted.borrow() == key {
             return;
         }
         *self.history_wanted.borrow_mut() = key.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let since = telegraph_core::now_ms().saturating_sub(HISTORY_DAYS * 86_400_000);
+            let since = telegraph_core::now_ms().saturating_sub(days as u64 * 86_400_000);
             let q = telegraph_core::store::Query {
                 since: Some(since),
                 text: Some(query).filter(|q| !q.is_empty()),
@@ -984,12 +1090,12 @@ impl Board {
         let query = self.query.borrow();
         let terms = query_terms(&query);
         let hist_guard = (view == View::History).then(|| self.history.borrow());
-        let source: &[Note] = match &hist_guard {
-            Some(h) => h.as_slice(),
-            None => s.notes.as_slice(),
+        let source: Vec<&Note> = match &hist_guard {
+            Some(h) => with_live(h, &s.notes),
+            None => s.notes.iter().collect(),
         };
         let base: Vec<&Note> = source
-            .iter()
+            .into_iter()
             .filter(|n| (view != View::Waiting || waiting(n)) && matches_terms(n, &terms))
             .collect();
 
@@ -1043,8 +1149,13 @@ impl Board {
             set_class(&self.clear, "clear-waiting", is_waiting && !armed);
             set_class(&self.clear, "danger", armed);
         }
-        let history_limit = (view == View::History).then(|| self.history_shown.get());
-        let mut sig = format!("{view:?}|{:?}|{history_limit:?}|", app.as_deref());
+        let limit = self.rows_shown.get();
+        // Unread ones past what a snapshot carries.
+        let beyond = match view {
+            View::Unread => (s.unread as usize).saturating_sub(s.notes.len()),
+            _ => 0,
+        };
+        let mut sig = format!("{view:?}|{:?}|{limit}|{beyond}|", app.as_deref());
         for n in &shown {
             sig.push_str(&format!("{}:{}:{:?}:{},", n.id, n.updated, n.state, n.live));
         }
@@ -1057,18 +1168,18 @@ impl Board {
         self.count.set_text(&match (shown.len(), apps) {
             (0, _) => String::new(),
             (1, _) => "1 notification".into(),
+            (n, _) if beyond > 0 => format!("{n} of {} notifications", s.unread),
             (n, 1) => format!("{n} notifications"),
             (n, a) => format!("{n} notifications from {a} apps"),
         });
-        let image_appeared = self.tiles.borrow().iter().any(|t| {
-            t.missing_image
-                && t.image
-                    .as_deref()
-                    .is_some_and(|p| std::path::Path::new(p).is_file())
-        });
+        let image_appeared = self
+            .tiles
+            .borrow()
+            .iter()
+            .any(|t| t.missing_image && !card::image_missing(&t.built));
         if image_appeared || *self.rendered.borrow() != sig {
             *self.rendered.borrow_mut() = sig;
-            self.build_list(&grouped, shown.len(), history_limit, query.is_empty());
+            self.build_list(&grouped, shown.len(), limit, beyond, query.is_empty());
         }
         // The selection stays on its notification, or clears if no longer visible.
         if let Some(id) = self.selected.get()
@@ -1093,11 +1204,6 @@ impl Board {
             Level::Frost => (Status::Frost, "unread"),
             Level::Quiet => (Status::Idle, "quiet"),
         };
-        let (status, chip) = if s.dnd && s.level < Level::Red {
-            (Status::Caution, "do not disturb")
-        } else {
-            (status, chip)
-        };
         self.header.set_tone(status, chip);
         let mut sub = match s.unread {
             0 => "nothing unread".to_string(),
@@ -1108,7 +1214,7 @@ impl Board {
             sub.push_str(&format!(" \u{b7} {} need you", s.needs_you));
         }
         if s.dnd {
-            sub.push_str(" \u{b7} popups held");
+            sub.push_str(" \u{b7} do not disturb");
         }
         if s.sharing {
             sub.push_str(&format!(" \u{b7} {SHARE_QUIET}"));
@@ -1180,7 +1286,7 @@ impl Board {
             b.connect_clicked(move |_| {
                 if let Some(d) = w.upgrade() {
                     d.disarm_clear();
-                    d.history_shown.set(HISTORY_PAGE);
+                    d.rows_shown.set(PAGE);
                     *d.app.borrow_mut() = app_for_click.clone();
                     d.selected.set(None);
                     d.render();
@@ -1205,23 +1311,29 @@ impl Board {
         self: &Rc<Self>,
         grouped: &[(String, Vec<&Note>, bool)],
         total_shown: usize,
-        history_limit: Option<usize>,
+        limit: usize,
+        beyond: usize,
         query_empty: bool,
     ) {
-        widgets::clear(&self.list);
-        self.tiles.borrow_mut().clear();
+        // Tiles whose notification did not change stay as they are.
+        let mut old: std::collections::HashMap<u32, Tile> =
+            self.tiles.take().into_iter().map(|t| (t.id, t)).collect();
         if total_shown == 0 {
             let text = match (self.view.get(), query_empty) {
-                (_, false) => "Nothing matches.",
-                (View::Unread, true) => "Nothing unread. New notifications land here.",
-                (View::Waiting, true) => "Nothing waits on you.",
-                (View::History, true) => "No notifications in the last 30 days.",
+                (_, false) => "Nothing matches.".to_string(),
+                (View::Unread, true) => "Nothing unread. New notifications land here.".into(),
+                (View::Waiting, true) => "Nothing waits on you.".into(),
+                (View::History, true) => format!(
+                    "No notifications in the last {}.",
+                    days(self.cfg.borrow().history.keep_days)
+                ),
             };
-            self.list.append(&widgets::empty(text));
+            arrange(&self.list, &[widgets::empty(&text).upcast()]);
             return;
         }
-        let history = history_limit.is_some();
-        let limit = history_limit.unwrap_or(usize::MAX);
+        let history = self.view.get() == View::History;
+        let mut rows: Vec<gtk::Widget> = vec![];
+        let mut tiles: Vec<Tile> = vec![];
         let now = telegraph_core::now_ms();
         let mut built = 0usize;
         for (app, notes, is_waiting_group) in grouped {
@@ -1236,7 +1348,7 @@ impl Board {
             name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             head.append(&name);
-            let open: Vec<u32> = slice
+            let open: Vec<u32> = notes
                 .iter()
                 .filter(|n| n.state == State::Unread)
                 .map(|n| n.id)
@@ -1255,21 +1367,26 @@ impl Board {
                 });
                 head.append(&b);
             }
-            self.list.append(&head);
+            rows.push(head.upcast());
             for n in slice {
-                let (tile, missing_image) = self.tile(n, now, history);
-                self.list.append(&tile);
-                self.tiles.borrow_mut().push(Tile {
-                    id: n.id,
-                    missing_image,
-                    image: missing_image.then(|| n.image.clone()).flatten(),
-                    root: tile,
-                });
+                let tile = match old.remove(&n.id) {
+                    Some(t)
+                        if t.built == **n
+                            && t.history == history
+                            && !(t.missing_image && !card::image_missing(n)) =>
+                    {
+                        t.time.set_text(&when(n, now, history));
+                        t
+                    }
+                    _ => self.tile(n, now, history),
+                };
+                rows.push(tile.root.clone().upcast());
+                tiles.push(tile);
                 built += 1;
             }
         }
         let remaining = total_shown.saturating_sub(built);
-        if history && remaining > 0 {
+        if remaining > 0 {
             let more = gtk::Button::with_label(&format!("Load more ({remaining} left)"));
             more.add_css_class("chip");
             more.set_focus_on_click(false);
@@ -1278,17 +1395,25 @@ impl Board {
             let w = Rc::downgrade(self);
             more.connect_clicked(move |_| {
                 if let Some(b) = w.upgrade() {
-                    b.history_shown
-                        .set(b.history_shown.get().saturating_add(HISTORY_PAGE));
+                    b.rows_shown.set(b.rows_shown.get().saturating_add(PAGE));
                     b.rendered.borrow_mut().clear();
                     b.render();
                 }
             });
-            self.list.append(&more);
+            rows.push(more.upcast());
+        } else if beyond > 0 {
+            rows.push(
+                widgets::empty(&format!(
+                    "{beyond} older unread are not listed here. History has them."
+                ))
+                .upcast(),
+            );
         }
+        arrange(&self.list, &rows);
+        *self.tiles.borrow_mut() = tiles;
     }
 
-    fn tile(self: &Rc<Self>, n: &Note, now: u64, history: bool) -> (gtk::Box, bool) {
+    fn tile(self: &Rc<Self>, n: &Note, now: u64, history: bool) -> Tile {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.add_css_class("tile");
         root.add_css_class("note");
@@ -1311,12 +1436,7 @@ impl Board {
         if history && n.state != State::Unread {
             head.append(&label(n.state.as_str(), &["badge"]));
         }
-        let when = if history {
-            telegraph_core::time::stamp(now, n.updated)
-        } else {
-            telegraph_core::time::ago(now, n.updated)
-        };
-        let time = label(&when, &["sub", "time"]);
+        let time = label(&when(n, now, history), &["sub", "time"]);
         time.set_valign(gtk::Align::Start);
         head.append(&time);
         text.append(&head);
@@ -1361,7 +1481,14 @@ impl Board {
             });
             root.add_controller(click);
         }
-        (root, missing_image)
+        Tile {
+            id: n.id,
+            built: n.clone(),
+            history,
+            missing_image,
+            time,
+            root,
+        }
     }
 
     fn mark_selected(&self) {
@@ -1405,7 +1532,14 @@ impl Board {
             None => self.tiles.borrow().first()?.id,
         };
         match self.view.get() {
-            View::History => self.history.borrow().iter().find(|n| n.id == id).cloned(),
+            View::History => {
+                let (history, snap) = (self.history.borrow(), self.snap.borrow());
+                let open = snap.as_ref().map(|s| s.notes.as_slice()).unwrap_or(&[]);
+                with_live(&history, open)
+                    .into_iter()
+                    .find(|n| n.id == id)
+                    .cloned()
+            }
             View::Unread | View::Waiting => self
                 .snap
                 .borrow()
@@ -1437,7 +1571,14 @@ impl Board {
         if n.state != State::Unread {
             return;
         }
-        if !n.live {
+        // Past the ones a snapshot carries only the daemon knows, and it says
+        // why when it cannot.
+        let known = self
+            .snap
+            .borrow()
+            .as_ref()
+            .is_none_or(|s| s.unread as usize <= s.notes.len());
+        if !n.live && known {
             self.notice.flash(
                 &format!(
                     "{} sent this before Telegraph last started and no longer listens for it",
@@ -1656,6 +1797,20 @@ mod tests {
         assert!(!matches(&n, "<b>"));
     }
 
+    #[test]
+    fn history_shows_open_ones_as_the_daemon_has_them() {
+        let live = note(1, "mail", 10);
+        let mut row = live.clone();
+        row.live = false;
+        let mut ended = note(2, "mail", 5);
+        ended.live = false;
+        ended.state = State::Dismissed;
+        let rows = [row, ended];
+        let shown = with_live(&rows, std::slice::from_ref(&live));
+        assert!(shown[0].live && !shown[1].live);
+        assert!(with_live(&rows, &[]).iter().all(|n| !n.live));
+    }
+
     fn crit_note(id: u32, app: &str, updated: u64) -> Note {
         Note {
             urgency: telegraph_core::model::Urgency::Critical,
@@ -1734,11 +1889,27 @@ mod tests {
         assert_eq!(p.request(), Request::ClearRoutine);
 
         let pw = clear_plan(View::Waiting, &snap, &mixed_refs[..2], None, "").unwrap();
-        assert_eq!(pw, ClearPlan::AllWaiting { count: 2 });
+        assert_eq!(
+            pw,
+            ClearPlan::AllWaiting {
+                count: 2,
+                ids: vec![1, 2]
+            }
+        );
         assert!(pw.needs_confirm());
         assert_eq!(pw.button_label(false), "Clear waiting (2)");
         assert_eq!(pw.button_label(true), "Confirm clear (2)?");
-        assert_eq!(pw.request(), Request::ClearWaiting);
+        assert_eq!(pw.request(), Request::DismissMany { ids: vec![1, 2] });
+        // The same count of other alerts is another question.
+        let mut later = snap.clone();
+        later.notes[0].id = 9;
+        let later = clear_plan(View::Waiting, &later, &[], None, "").unwrap();
+        assert_ne!(later.confirm_key(), pw.confirm_key());
+        // More than the snapshot has: the daemon knows them all.
+        let mut many = snap.clone();
+        many.waiting = 300;
+        let many = clear_plan(View::Waiting, &many, &[], None, "").unwrap();
+        assert_eq!(many.request(), Request::ClearWaiting);
 
         assert!(clear_plan(View::History, &snap, &mixed_refs, None, "").is_none());
 
@@ -1753,7 +1924,13 @@ mod tests {
             ..Default::default()
         };
         let p = clear_plan(View::Unread, &snap_wait, &wait_refs, None, "").unwrap();
-        assert_eq!(p, ClearPlan::AllWaiting { count: 2 });
+        assert_eq!(
+            p,
+            ClearPlan::AllWaiting {
+                count: 2,
+                ids: vec![1, 2]
+            }
+        );
 
         // Only routine left on Unread.
         let rout_only = mixed[2..].to_vec();
