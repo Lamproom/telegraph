@@ -37,6 +37,7 @@ pub struct Popups {
     cfg: RefCell<Config>,
     /// The suite's scale (`lamproom scale`), which widens the popups too.
     scale: Cell<Scale>,
+    scale_css: gtk::CssProvider,
     /// Bumped by each [`Popups::cloak`], so only the latest one ends it.
     cloaks: Cell<u64>,
     /// A cloak is running: the window stays hidden whatever the snapshots say.
@@ -63,6 +64,12 @@ impl Popups {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
         list.add_css_class("stack");
         window.set_child(Some(&list));
+        let scale_css = gtk::CssProvider::new();
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&window),
+            &scale_css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+        );
         let p = Rc::new(Popups {
             window,
             list,
@@ -70,6 +77,7 @@ impl Popups {
             errors,
             cfg: RefCell::new(cfg.clone()),
             scale: Cell::new(Scale::Default),
+            scale_css,
             cloaks: Cell::new(0),
             cloaked: Cell::new(false),
         });
@@ -127,6 +135,10 @@ impl Popups {
         let factor = suite.scale.factor();
         card::set_class(&self.window, "scale-comfort", factor >= 1.10);
         card::set_class(&self.window, "scale-large", factor >= 1.22);
+        self.scale_css.load_from_string(&format!(
+            "window.popups {{ font-size: {:.2}px; }}",
+            13.0 * factor
+        ));
         self.scale.set(suite.scale);
         self.size();
     }

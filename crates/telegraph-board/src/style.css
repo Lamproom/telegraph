@@ -15,11 +15,11 @@ button.chip {
   min-height: 0;
   min-width: 0;
   padding: 2px 9px;
-  font-size: 11px;
+  font-size: 0.85em;
 }
 button.chip:hover { background: @ba_tile_hover; color: @ba_fg; }
 button.chip.active { background: alpha(@ba_accent, 0.16); border-color: alpha(@ba_accent, 0.45); color: @ba_fg; }
-.count { font-size: 11px; }
+.count { font-size: 0.85em; }
 .actions button.active { border-color: @ba_accent; color: @ba_accent; }
 .actions button.clear-routine {
   border-color: alpha(@ba_frost, 0.45);
@@ -34,15 +34,15 @@ button.chip.active { background: alpha(@ba_accent, 0.16); border-color: alpha(@b
 
 .group { margin-top: 6px; }
 .group:first-child { margin-top: 0; }
-.group button.flat-chip { font-size: 10.5px; padding: 0 8px; min-height: 0; }
-.note .name { font-size: 13px; }
+.group button.flat-chip { font-size: 0.82em; padding: 0 8px; min-height: 0; }
+.note .name { font-size: 1.00em; }
 /* Summaries and bodies are other apps' text, often commands: a ligature
    font such as PragmataPro Liga draws `--all` as a long dash. */
 .summary, .body { font-feature-settings: "liga" 0, "calt" 0; }
 .note .time { font-feature-settings: "tnum"; }
-.note .sub { font-size: 11.5px; }
+.note .sub { font-size: 0.88em; }
 .note.read { opacity: 0.72; }
-.note .pic.glyph, .popup .pic.glyph { color: @ba_dim; font-size: 18px; }
+.note .pic.glyph, .popup .pic.glyph { color: @ba_dim; font-size: 1.38em; }
 
 /* The x on a tile or a popup. */
 button.close {
@@ -53,7 +53,7 @@ button.close {
   min-height: 0;
   min-width: 0;
   padding: 0 4px;
-  font-size: 13px;
+  font-size: 1.00em;
 }
 button.close:hover { color: @ba_fg; background: @ba_tile_hover; }
 
@@ -61,10 +61,10 @@ progressbar.value trough { min-height: 4px; border-radius: 2px; background: @ba_
 progressbar.value progress { min-height: 4px; border-radius: 2px; background: @ba_accent; border: none; }
 
 /* ---- the popups ---- */
-window.popups { background: transparent; }
+window.popups { background: transparent; font-size: 13px; }
 .stack { padding: 2px 14px 18px 14px; }
 .popup {
-  background: @ba_panel;
+  background: @ba_menu;
   border: 1px solid @ba_border;
   border-left: 3px solid alpha(@ba_frost, 0.75);
   border-radius: 13px;
@@ -72,36 +72,13 @@ window.popups { background: transparent; }
   padding: 10px 10px 10px 12px;
   transition: background-color 200ms;
 }
-.popup:hover { background: mix(@ba_panel, @ba_tile_hover, 0.6); }
+.popup:hover { background: mix(@ba_menu, @ba_tile_hover, 0.6); }
 .popup.caution { border-left-color: @ba_caution; }
-.popup.stop { border-left-color: @ba_stop; background: mix(@ba_panel, @ba_stop, 0.08); }
+.popup.stop { border-left-color: @ba_stop; background: mix(@ba_menu, @ba_stop, 0.08); }
 .popup.low { border-left-color: @ba_border; }
 .popup.low .summary, .popup.low .body { color: @ba_dim; }
-.popup .app { color: @ba_dim; font-size: 10.5px; font-weight: bold; letter-spacing: 1px; }
-.popup .summary { font-weight: bold; font-size: 13.5px; color: @ba_bright; }
-.popup .body { color: @ba_fg; font-size: 12.5px; }
-.popup .pic.glyph { font-size: 26px; }
-.popup .actions button { font-size: 12px; padding: 4px 10px; }
-
-/* ---- the suite's scale presets: popups, then the drawer ---- */
-window.popups.scale-comfort .popup .app { font-size: 12px; }
-window.popups.scale-comfort .popup .summary { font-size: 15.5px; }
-window.popups.scale-comfort .popup .body { font-size: 14.5px; }
-window.popups.scale-comfort .popup .actions button { font-size: 14px; }
-
-window.popups.scale-large .popup .app { font-size: 13px; }
-window.popups.scale-large .popup .summary { font-size: 17px; }
-window.popups.scale-large .popup .body { font-size: 15.5px; }
-window.popups.scale-large .popup .actions button { font-size: 15px; }
-
-window.drawer.scale-comfort button.chip,
-window.drawer.scale-comfort .count { font-size: 12.5px; }
-window.drawer.scale-comfort .group button.flat-chip { font-size: 12px; }
-window.drawer.scale-comfort .note .name { font-size: 15px; }
-window.drawer.scale-comfort .note .sub { font-size: 13px; }
-
-window.drawer.scale-large button.chip,
-window.drawer.scale-large .count { font-size: 13.5px; }
-window.drawer.scale-large .group button.flat-chip { font-size: 13px; }
-window.drawer.scale-large .note .name { font-size: 16px; }
-window.drawer.scale-large .note .sub { font-size: 14.5px; }
+.popup .app { color: @ba_dim; font-size: 0.82em; font-weight: bold; letter-spacing: 1px; }
+.popup .summary { font-weight: bold; font-size: 1.04em; color: @ba_bright; }
+.popup .body { color: @ba_fg; font-size: 0.96em; }
+.popup .pic.glyph { font-size: 2.00em; }
+.popup .actions button { font-size: 0.92em; padding: 4px 10px; }
