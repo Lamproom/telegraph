@@ -18,12 +18,13 @@ retired = [
   "popup-watchdog.sh",
   "log-notification.sh",
 ]
-# Where it builds and is checked today: the pre-push hook and CI hold it to
+# Where it builds and is checked today: the pre-push hook holds it to
 # this list. Telegraph is the Linux desktop's notification daemon: there is
 # no Windows or macOS port to plan.
 platforms = ["linux"]
 planned = []
-# Its stow package in dot-files: the user unit and the D-Bus activation file.
+# Its stow package in dot-files: the D-Bus activation file (the user unit comes
+# with the package).
 stow = "telegraph"
 # Its package in Lamproom/pkgbuilds.
 package = "lamproom-telegraph-bin"

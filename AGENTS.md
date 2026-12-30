@@ -34,11 +34,11 @@ Run cargo under `lowprio` on this desktop, one build at a time:
 `tools/e2e.sh` (the real daemon and CLI against `notify-send` and `gdbus`
 on a private session bus; it needs `dbus-run-session`, `notify-send` and
 `gdbus`). `crates/telegraph/tests/dbus.rs` starts a private `dbus-daemon`
-per test, so the tests never touch the desktop's notifications. CI runs all
-of them plus `cargo deny check` (`deny.toml`). Releases go through
-bar-anchor's shared release workflow: a `build: X.Y.Z` commit (the
-workspace version and the lock) with notes in `docs/releases/X.Y.Z.md`,
-written for users, then the tag `vX.Y.Z`.
+per test, so the tests never touch the desktop's notifications. The
+pre-push hook runs clippy, the tests and `cargo deny check` (`deny.toml`);
+run `tools/e2e.sh` yourself. There is no CI. A release is a `build: X.Y.Z` commit (the workspace version and
+the lock) with notes in `docs/releases/X.Y.Z.md`, written for users, pushed,
+then `lamproom-release` here, which tags, builds, publishes and installs it.
 `.githooks/pre-push` is a verbatim copy of bar-anchor's `tools/pre-push`:
 change it there and copy it back. Turn it on once per clone with
 `git config core.hooksPath .githooks`.
@@ -47,8 +47,7 @@ To look at the drawer or popups without a daemon:
 `telegraph-board --shot out.png snapshot.json [unread|waiting|history|popups]`
 draws them into plain windows and saves a PNG (`tools/sample.py` writes a
 snapshot). The windows have the app id `io.github.nathanielinman.Telegraph`:
-on Nate's desktop put them on workspace 10 with a Hyprland window rule
-first, and turn the rule off afterward.
+on Nate's desktop open them on workspace 10 with `wsrun 10 -- ...`.
 
 ## Isolation
 
@@ -103,13 +102,9 @@ is a freedesktop thing; there is no port planned.
 ## The installed copy
 
 This desk runs the released package, `lamproom-telegraph-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
-
-```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
-paru -Sy --pkgbuilds && paru -S lamproom-telegraph-bin
-```
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`lamproom-release` updates it. Then `telegraph restart` and
+`telegraph doctor`: the daemon should run under `telegraph.service`.
 
 Never copy a build into `~/.local/bin`: a shell would find that one and the
 bar the other. Test a build from `target/`, isolated as above.

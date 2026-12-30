@@ -22,8 +22,8 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/telegraph/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/telegraph?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
-  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <img src="https://img.shields.io/badge/status-early-ebcb8b" alt="Early">
+  <img src="https://img.shields.io/badge/Arch%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
@@ -58,7 +58,7 @@ or a failed nightly build was waiting. Telegraph replaces all three.
   back. Notifications the app marked transient (a volume change) are the
   exception: they only ever pop up and never reach the history.
 - **History that stays.** Every notification goes into SQLite as it
-  arrives, with its raw hints, and stays for 30 days whether you dismissed
+  arrives, with its raw hints, and stays for 30 days (`history.keep_days`) whether you dismissed
   it, clicked it or never saw it. `telegraph ls` and the drawer's search
   read it.
 - **Do not disturb you can read.** Popups wait in the drawer while it is
@@ -76,7 +76,7 @@ A click on the bell opens the drawer out of it, on whichever monitor you
 clicked, with the same look and keys as every other drawer in the suite.
 **Unread** holds everything you have not dealt with, waiting and critical
 alerts pinned at the top, grouped by app, newest first; **Waiting** holds
-only the ones that need an answer; **History** is the last 30 days, with a
+only the ones that need an answer; **History** is the last 30 days (`history.keep_days`), with a
 badge saying how each one ended. Above the list are a search box, a chip
 per app to filter by, do not disturb and Clear. Clear is two-tier: it
 sweeps routine notifications first (**Clear routine**) so waiting and
@@ -113,7 +113,7 @@ telegraph dnd [on|off|toggle]     do not disturb (no argument: whether it is on)
 telegraph ls [--app NAME] [--since SPAN] [--unread] [--limit N] [--json]
 telegraph clear [--all]           dismiss routine unread notifications (--all includes waiting/critical)
 telegraph status [--json]         unread counts and do not disturb
-telegraph doctor [--json]         check config, daemon and screen-share watch
+telegraph doctor [--json]         check config, daemon, popups, history and screen-share watch
 telegraph bar                     the waybar module (prints JSON lines)
 telegraph daemon [--replace]      run the daemon in the foreground
 telegraph restart                 restart the daemon and the drawer
@@ -133,8 +133,8 @@ paru -Sy --pkgbuilds && paru -S lamproom-telegraph-bin
 Then hand it your notifications, [below](#coming-from-swaync): with the package, skip the two
 `sed` commands, since the unit and the D-Bus file are already in place.
 
-Telegraph is at 0.2. It runs on Linux with Wayland; the drawer and popups
-need a compositor with layer shell (Hyprland, sway, niri). Elsewhere, grab a tarball from the
+Telegraph runs on Linux with Wayland; the drawer and popups
+need a compositor with layer shell (niri, Hyprland, sway). Elsewhere, grab a tarball from the
 [releases](https://github.com/Lamproom/telegraph/releases) (each one also
 carries the man page, shell completions, the systemd unit, the D-Bus service
 file and example configs) or build from source:
@@ -212,7 +212,7 @@ D-Bus service file from `~/.local/share/dbus-1/services/`,
 
 The module prints a bell and the unread count, and a new line only when
 something changes. Its class is `quiet`, `frost`, `amber` or `red`, plus
-`dnd` while do not disturb is on and `sharing` while a screen share holds
+`muted` while do not disturb is on and `sharing` while a screen share holds
 popups, so you color it in waybar's `style.css`.
 [`packaging/examples/waybar-style.css`](packaging/examples/waybar-style.css)
 has the colors from the hero. The tooltip shows counts and app names, never
@@ -240,7 +240,7 @@ pixels in `~/.cache/telegraph/images` (pruned with the history), and the
 logs beside the history.
 
 [docs/design.md](docs/design.md) is the full spec: the D-Bus surface, the
-lifecycle rules, the store and what 0.2 adds.
+lifecycle rules, the store and what may come later.
 
 ## License
 
