@@ -143,6 +143,10 @@ pub struct Reply {
     /// Do not disturb after a `dnd` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnd: Option<bool>,
+    /// In a `hide_for_capture` reply: whether anything was on screen to hide.
+    /// Lineside waits for the screen to change only when it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
     /// In a `snapshot` reply: what the daemon knows of screen shares, for
     /// `telegraph doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

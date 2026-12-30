@@ -594,11 +594,12 @@ fn handle(d: Shared, stream: Stream) {
             }
             Request::HideForCapture { ms } => {
                 let ms = ms.min(telegraph_core::protocol::MAX_CAPTURE_MS);
-                broadcast(
-                    &mut d.lock().boards,
-                    &event_line(&Event::HideForCapture { ms }),
-                );
-                Reply::ok()
+                let mut st = d.lock();
+                broadcast(&mut st.boards, &event_line(&Event::HideForCapture { ms }));
+                Reply {
+                    hidden: Some(st.desk.has_popups()),
+                    ..Reply::ok()
+                }
             }
             Request::Dismiss { id } => {
                 let launch = {

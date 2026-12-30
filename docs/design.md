@@ -182,7 +182,8 @@ caller's Wayland session), `hide`, `dismiss {id}`, `invoke {id, action, token?}`
 `hide_for_capture` is Lineside's clean capture: the popups leave the
 screen for `ms` milliseconds (400 when left out, at most 2000) and come
 back with whatever is still open, so a screenshot taken in between has
-none. The daemon answers once it has told the board; notifications keep
+none. The daemon answers once it has told the board, with `hidden` false when
+no popup was up; notifications keep
 their clocks meanwhile.
 
 A `bar` subscriber gets waybar lines. A `board` subscriber gets events:
