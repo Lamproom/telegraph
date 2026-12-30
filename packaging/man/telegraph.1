@@ -72,10 +72,12 @@ With
 dismiss every unread notification including waiting and critical ones.
 .TP
 .BR status " [" \-\-json ]
-Unread counts, the lamp's colour and do not disturb.
+Unread counts (all, critical, and waiting on you), the lamp's colour and do not
+disturb.
 .TP
 .BR doctor " [" \-\-json ]
-Check the config, the daemon and whether it can see screen shares.
+Check the config, the daemon, whether telegraph.service runs it, whether popups
+and the history work, and whether it can see screen shares.
 Exits 1 when something is wrong, such as no connection to PipeWire.
 .TP
 .B bar
@@ -87,7 +89,8 @@ Run the daemon in the foreground.
 takes the name from a running notification daemon that allows it.
 .TP
 .B restart
-Restart the daemon (through systemd when telegraph.service runs it).
+Restart the daemon, through systemd when telegraph.service is enabled or
+running. A daemon that runs outside the unit is moved back under it.
 .SH FILES
 .TP
 .I ~/.config/telegraph/config.toml

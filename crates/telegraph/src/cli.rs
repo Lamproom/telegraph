@@ -231,6 +231,7 @@ fn status(json: bool) -> Result<i32> {
             "level": s.level.as_str(),
             "unread": s.unread,
             "needs_you": s.needs_you,
+            "waiting": s.waiting,
             "popups": s.popups.len(),
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -239,6 +240,7 @@ fn status(json: bool) -> Result<i32> {
     println!("{:<15}{}", "lamp", s.level.as_str());
     println!("{:<15}{}", "unread", s.unread);
     println!("{:<15}{}", "need you", s.needs_you);
+    println!("{:<15}{}", "waiting", s.waiting);
     println!("{:<15}{}", "on screen", s.popups.len());
     println!(
         "{:<15}{}",
@@ -314,6 +316,26 @@ fn doctor(json: bool) -> Result<i32> {
     } else {
         checks.push(("config", "info", "no config file, using defaults".into()));
     }
+    if let Ok(ping) = send(&Request::Ping) {
+        if ping.stale {
+            checks.push((
+                "version",
+                "warn",
+                "an upgrade replaced the running daemon's program; run `telegraph restart`".into(),
+            ));
+        }
+        if let Some((level, detail)) = unit_check(&ping) {
+            checks.push(("systemd", level, detail));
+        }
+        checks.push(match ping.board_error {
+            Some(e) => ("popups", "fail", e),
+            None => ("popups", "ok", "telegraph-board starts when needed".into()),
+        });
+        checks.push(match ping.history_error {
+            Some(e) => ("history", "fail", e),
+            None => ("history", "ok", paths::tilde(&paths::db_file())),
+        });
+    }
     match settled_snapshot() {
         Ok(r) => {
             let (level, detail) = share_check(r.share.as_deref());
@@ -375,24 +397,64 @@ fn stop_daemon() -> bool {
     ok && lines.all(|l| l.is_ok())
 }
 
-/// The daemon runs under systemd when its unit is active.
-fn under_systemd() -> bool {
+const UNIT: &str = "telegraph.service";
+
+/// A development daemon (its own runtime folder) has nothing to do with the
+/// installed unit, which must not be touched for it.
+fn dev_build() -> bool {
+    std::env::var_os("TELEGRAPH_RUNTIME_DIR").is_some_and(|d| !d.is_empty())
+}
+
+fn systemctl_quiet(verb: &str) -> bool {
     std::process::Command::new("systemctl")
-        .args(["--user", "--quiet", "is-active", "telegraph.service"])
+        .args(["--user", "--quiet", verb, UNIT])
+        .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
 
-fn restart() -> Result<i32> {
-    if under_systemd() {
-        let ok = std::process::Command::new("systemctl")
-            .args(["--user", "restart", "telegraph.service"])
-            .status()?
-            .success();
-        if !ok {
-            return Err(anyhow!("systemctl --user restart telegraph.service failed"));
+/// systemd owns the daemon when its unit is enabled or running: clients then
+/// ask systemd for it. One they started themselves would live in the bar's
+/// cgroup, die with the bar and keep the unit from ever starting.
+fn systemd_owns() -> bool {
+    !dev_build() && (systemctl_quiet("is-enabled") || systemctl_quiet("is-active"))
+}
+
+/// `systemctl --user ACTION telegraph.service`, then waits until the daemon
+/// answers.
+fn systemctl_and_wait(action: &str) -> Result<()> {
+    let ok = std::process::Command::new("systemctl")
+        .args(["--user", action, UNIT])
+        .status()?
+        .success();
+    if !ok {
+        return Err(anyhow!("systemctl --user {action} {UNIT} failed"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if daemon_answers() {
+            return Ok(());
         }
-        println!("telegraph: restarted telegraph.service");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!(
+        "{UNIT} did not answer; see journalctl --user -u {UNIT}"
+    ))
+}
+
+/// Restarts the unit, first stopping a daemon that runs outside it: that one
+/// holds the lock and the bus name, so the unit's would give up.
+fn restart_unit() -> Result<()> {
+    if !systemctl_quiet("is-active") && !stop_daemon() {
+        return Err(anyhow!("the running daemon did not quit"));
+    }
+    systemctl_and_wait("restart")
+}
+
+fn restart() -> Result<i32> {
+    if systemd_owns() {
+        restart_unit()?;
+        println!("telegraph: restarted {UNIT}");
         return Ok(0);
     }
     if telegraph_core::transport::daemon_alive() && !stop_daemon() {
@@ -403,18 +465,50 @@ fn restart() -> Result<i32> {
     Ok(0)
 }
 
-/// Starts the daemon in the background when it is not running. One whose
-/// binary an upgrade replaced is swapped for the new one first.
+/// Starts the daemon when it is not running. One whose binary an upgrade
+/// replaced is swapped for the new one first.
 fn ensure_daemon() -> Result<()> {
     if telegraph_core::transport::daemon_alive() {
         let stale =
             telegraph_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
                 .is_ok_and(|r| r.stale);
-        if !stale || !stop_daemon() {
+        if !stale {
             return Ok(());
         }
+        if systemd_owns() {
+            return restart_unit();
+        }
+        if !stop_daemon() {
+            return Ok(());
+        }
+    } else if systemd_owns() {
+        return systemctl_and_wait("start");
     }
     start_daemon()
+}
+
+/// Who runs the daemon, and whether it is the installed one: what `doctor`
+/// says beyond "it answers".
+fn unit_check(ping: &telegraph_core::protocol::Reply) -> Option<(&'static str, String)> {
+    if dev_build() || !systemctl_quiet("is-enabled") {
+        return None;
+    }
+    let main = std::process::Command::new("systemctl")
+        .args(["--user", "show", "-p", "MainPID", "--value", UNIT])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse::<u32>().ok())?;
+    Some(if Some(main) == ping.pid {
+        ("ok", format!("{UNIT} runs the daemon"))
+    } else {
+        (
+            "warn",
+            format!(
+                "{UNIT} is enabled, but the daemon runs outside it and will not come \
+                 back by itself; run `telegraph restart`"
+            ),
+        )
+    })
 }
 
 fn daemon_answers() -> bool {
