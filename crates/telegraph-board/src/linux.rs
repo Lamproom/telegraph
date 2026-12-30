@@ -80,7 +80,10 @@ pub fn main() -> glib::ExitCode {
         });
         let watches = {
             let tx = tx.clone();
-            boot::watch_files([telegraph_core::paths::config_file()], move || {
+            // The suite's own config too, for the popups' scale.
+            let suite = bar_anchor::config::config_path();
+            let files = std::iter::once(telegraph_core::paths::config_file()).chain(suite);
+            boot::watch_files(files, move || {
                 let _ = tx.send_blocking(Msg::ConfigChanged);
             })
         };

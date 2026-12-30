@@ -836,6 +836,7 @@ impl Board {
                 self.drawer
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
                 self.popups.set_config(&cfg);
+                self.popups.set_scale(&bar_anchor::config::Config::load());
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),

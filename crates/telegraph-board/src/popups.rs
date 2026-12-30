@@ -9,6 +9,7 @@
 //! for). When the daemon goes away, every card goes with it.
 
 use crate::card::{self, CLOSE, Errors, describe};
+use bar_anchor::config::Scale;
 use bar_anchor::widgets::label;
 use gtk::glib;
 use gtk::prelude::*;
@@ -34,6 +35,8 @@ pub struct Popups {
     cards: RefCell<Vec<Card>>,
     errors: Errors,
     cfg: RefCell<Config>,
+    /// The suite's scale (`lamproom scale`), which widens the popups too.
+    scale: Cell<Scale>,
     /// Bumped by each [`Popups::cloak`], so only the latest one ends it.
     cloaks: Cell<u64>,
     /// A cloak is running: the window stays hidden whatever the snapshots say.
@@ -66,10 +69,12 @@ impl Popups {
             cards: RefCell::new(vec![]),
             errors,
             cfg: RefCell::new(cfg.clone()),
+            scale: Cell::new(Scale::Default),
             cloaks: Cell::new(0),
             cloaked: Cell::new(false),
         });
         p.set_config(cfg);
+        p.set_scale(&bar_anchor::config::Config::load());
         p
     }
 
@@ -86,9 +91,9 @@ impl Popups {
             self.window.set_margin(Edge::Top, cfg.popups.margin_top);
             self.window.set_margin(Edge::Right, cfg.popups.margin_right);
         }
-        self.list.set_width_request(cfg.popups.width);
         let changed = *self.cfg.borrow() != *cfg;
         *self.cfg.borrow_mut() = cfg.clone();
+        self.size();
         if changed {
             // Sizes and icons come from the config: build every card again.
             let shown: Vec<Note> = self
@@ -110,6 +115,22 @@ impl Popups {
         }
     }
 
+    fn size(&self) {
+        let width = self.cfg.borrow().popups.width as f64 * self.scale.get().factor();
+        self.list.set_width_request(width.round() as i32);
+    }
+
+    /// Follows the scale of the suite's drawers. bar-anchor marks only the
+    /// drawer's window, so this one gets its classes here, at the same
+    /// steps.
+    pub fn set_scale(&self, suite: &bar_anchor::config::Config) {
+        let factor = suite.scale.factor();
+        card::set_class(&self.window, "scale-comfort", factor >= 1.10);
+        card::set_class(&self.window, "scale-large", factor >= 1.22);
+        self.scale.set(suite.scale);
+        self.size();
+    }
+
     /// Draws exactly `popups`, newest first.
     pub fn show(&self, popups: &[Shown]) {
         let mut cards = self.cards.borrow_mut();
@@ -127,11 +148,7 @@ impl Popups {
             let root = match at {
                 Some(i)
                     if cards[i].built == p.note
-                        && !(cards[i].missing_image
-                            && p.note
-                                .image
-                                .as_deref()
-                                .is_some_and(|s| std::path::Path::new(s).is_file())) =>
+                        && !(cards[i].missing_image && !card::image_missing(&p.note)) =>
                 {
                     cards[i].root.clone()
                 }
