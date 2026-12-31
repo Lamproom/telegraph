@@ -98,24 +98,33 @@ pub struct Session {
     pub hyprland: Option<String>,
     pub sway: Option<String>,
     pub niri: Option<String>,
+    #[serde(default)]
+    pub roadbed: Option<String>,
+    #[serde(default)]
+    pub roadbed_shell: Option<String>,
 }
 
 impl Session {
-    const VARS: [&'static str; 4] = [
+    const VARS: [&'static str; 6] = [
         "WAYLAND_DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "SWAYSOCK",
         "NIRI_SOCKET",
+        "ROADBED_SOCKET",
+        "ROADBED_SHELL_SOCKET",
     ];
 
     /// This process's session, or `None` outside a Wayland one.
     pub fn current() -> Option<Session> {
-        let [w, h, s, n] = Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
+        let [w, h, s, n, r, rs] =
+            Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
         w.is_some().then_some(Session {
             wayland_display: w,
             hyprland: h,
             sway: s,
             niri: n,
+            roadbed: r,
+            roadbed_shell: rs,
         })
     }
 
@@ -123,7 +132,7 @@ impl Session {
     /// `systemctl --user show-environment`. A compositor puts its variables
     /// there once it is up, which can be after the bus started this daemon.
     pub fn parse_environment(text: &str) -> Option<Session> {
-        let [w, h, s, n] = Self::VARS.map(|v| {
+        let [w, h, s, n, r, rs] = Self::VARS.map(|v| {
             text.lines()
                 .find_map(|l| l.strip_prefix(v)?.strip_prefix('='))
                 .filter(|v| !v.is_empty())
@@ -134,16 +143,20 @@ impl Session {
             hyprland: h,
             sway: s,
             niri: n,
+            roadbed: r,
+            roadbed_shell: rs,
         })
     }
 
     /// The variables to set (or, with `None`, unset) to run something in it.
-    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 6] {
         let values = [
             self.wayland_display.as_deref(),
             self.hyprland.as_deref(),
             self.sway.as_deref(),
             self.niri.as_deref(),
+            self.roadbed.as_deref(),
+            self.roadbed_shell.as_deref(),
         ];
         std::array::from_fn(|i| (Self::VARS[i], values[i]))
     }
@@ -316,6 +329,46 @@ mod tests {
         assert_eq!(s.wayland_display.as_deref(), Some("wayland-1"));
         assert_eq!(s.niri.as_deref(), Some("/run/user/1000/niri.sock"));
         assert_eq!(Session::parse_environment("HOME=/home/n\n"), None);
+    }
+
+    #[test]
+    fn roadbed_session_env_and_backwards_compat() {
+        let s = Session::parse_environment(
+            "WAYLAND_DISPLAY=wayland-1\nROADBED_SOCKET=/run/user/1000/roadbed.sock\nROADBED_SHELL_SOCKET=/run/user/1000/roadbed-shell.sock\n",
+        )
+        .unwrap();
+        assert_eq!(s.roadbed.as_deref(), Some("/run/user/1000/roadbed.sock"));
+        assert_eq!(
+            s.roadbed_shell.as_deref(),
+            Some("/run/user/1000/roadbed-shell.sock")
+        );
+        assert_eq!(
+            s.vars(),
+            [
+                ("WAYLAND_DISPLAY", Some("wayland-1")),
+                ("HYPRLAND_INSTANCE_SIGNATURE", None),
+                ("SWAYSOCK", None),
+                ("NIRI_SOCKET", None),
+                ("ROADBED_SOCKET", Some("/run/user/1000/roadbed.sock")),
+                (
+                    "ROADBED_SHELL_SOCKET",
+                    Some("/run/user/1000/roadbed-shell.sock")
+                ),
+            ]
+        );
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Session>(&json).unwrap(), s);
+
+        let legacy: Session = serde_json::from_str(
+            r#"{"wayland_display":"wayland-1","niri":"/run/user/1000/niri.sock"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.wayland_display.as_deref(), Some("wayland-1"));
+        assert_eq!(legacy.niri.as_deref(), Some("/run/user/1000/niri.sock"));
+        assert_eq!(legacy.roadbed, None);
+        assert_eq!(legacy.roadbed_shell, None);
+        assert_eq!(legacy.vars()[4], ("ROADBED_SOCKET", None));
+        assert_eq!(legacy.vars()[5], ("ROADBED_SHELL_SOCKET", None));
     }
 
     #[test]

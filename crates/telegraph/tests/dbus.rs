@@ -100,6 +100,8 @@ fn telegraph(dir: &Path, address: &str) -> Command {
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("SWAYSOCK")
         .env_remove("NIRI_SOCKET")
+        .env_remove("ROADBED_SOCKET")
+        .env_remove("ROADBED_SHELL_SOCKET")
         .env_remove("PIPEWIRE_REMOTE")
         .env_remove("PIPEWIRE_RUNTIME_DIR");
     c

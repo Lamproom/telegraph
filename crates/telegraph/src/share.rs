@@ -247,7 +247,7 @@ fn events(status: &ScreencastStatus) -> Option<UnixStream> {
             UnixStream::connect(bar_anchor::hypr::event_socket()?).ok()
         }
         ScreencastStatus::Active { .. } | ScreencastStatus::Inactive => {
-            let mut s = UnixStream::connect(bar_anchor::niri::socket()?).ok()?;
+            let mut s = UnixStream::connect(bar_anchor::wm::niri_like_socket()?).ok()?;
             s.write_all(b"\"EventStream\"\n").ok()?;
             Some(s)
         }

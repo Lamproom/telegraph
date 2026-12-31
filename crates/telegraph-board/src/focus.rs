@@ -3,9 +3,9 @@
 
 use bar_anchor::{Compositor, Window, WindowTarget};
 
-/// Focuses the matching window for `desktop_entry` across Hyprland, sway, and
-/// niri when either GTK produced no activation token or the compositor reports
-/// that activation focus is disabled.
+/// Focuses the matching window for `desktop_entry` across Hyprland, sway, niri,
+/// and Roadbed when either GTK produced no activation token or the compositor
+/// reports that activation focus is disabled.
 pub fn maybe_focus(desktop_entry: &str, had_token: bool) {
     let Some(kind) = bar_anchor::compositor_kind() else {
         return;
@@ -24,7 +24,7 @@ pub fn maybe_focus(desktop_entry: &str, had_token: bool) {
 fn valid_id(kind: Compositor, id: &str) -> bool {
     match kind {
         Compositor::Hyprland => bar_anchor::hypr::valid_address(id),
-        Compositor::Sway | Compositor::Niri => {
+        Compositor::Sway | Compositor::Niri | Compositor::Roadbed => {
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
         }
     }
@@ -171,5 +171,20 @@ mod tests {
             Some("42")
         );
         assert_eq!(find_window(Compositor::Sway, &sway_wins, "bad"), None);
+    }
+
+    #[test]
+    fn roadbed_finds_matching_windows_safely() {
+        let windows = vec![
+            win("10", "kitty", true, false, Some(3)),
+            win("20", "kitty", true, false, Some(1)),
+            win("30", "kitty", true, true, Some(0)),
+            win("bad-id", "bad", true, false, Some(0)),
+        ];
+        assert_eq!(
+            find_window(Compositor::Roadbed, &windows, "kitty").as_deref(),
+            Some("20")
+        );
+        assert_eq!(find_window(Compositor::Roadbed, &windows, "bad"), None);
     }
 }
