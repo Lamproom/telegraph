@@ -5,7 +5,6 @@
    for Telegraph alone (the popups too) in ~/.config/telegraph/style.css. */
 
 /* ---- the drawer's list ---- */
-.chips flowboxchild { padding: 0; min-width: 0; min-height: 0; }
 button.chip {
   background: transparent;
   border: 1px solid @ba_border;
